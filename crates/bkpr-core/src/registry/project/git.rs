@@ -52,7 +52,11 @@ fn watch_file(files: &mut BTreeMap<PathBuf, WatchedFile>, path: PathBuf, kind: W
             parent.is_dir().then(|| parent.join(relative))
         })
         .unwrap_or_else(|| path.clone());
-    for path in std::iter::once(location).chain(path.canonicalize().ok()) {
+    let resolved = path.canonicalize().ok();
+    for path in std::iter::once(path)
+        .chain(std::iter::once(location))
+        .chain(resolved)
+    {
         files
             .entry(path)
             .and_modify(|previous| {
@@ -674,9 +678,12 @@ impl<'a> Git<'a> {
         let origins =
             self.required(&["config", "--show-origin", "--name-only", "--null", "--list"])?;
         let mut origins = paths(&origins)?;
+        let mut seen_origins = BTreeSet::new();
         while let Some(origin) = origins.next() {
             origins.next().context("missing Git configuration key")?;
-            if let Some(path) = origin.strip_prefix(b"file:") {
+            if let Some(path) = origin.strip_prefix(b"file:")
+                && seen_origins.insert(path)
+            {
                 let path = PathBuf::from(OsString::from_vec(path.to_vec()));
                 watch_file(
                     &mut external_files,
@@ -712,8 +719,11 @@ impl<'a> Git<'a> {
         }
         for file in external_files.keys() {
             self.check()?;
-            if let Some(parent) = file.ancestors().skip(1).find(|path| path.is_dir()) {
-                directories.insert(parent.to_path_buf());
+            if let Some(parent) = file.ancestors().skip(1).find_map(|ancestor| {
+                let parent = ancestor.canonicalize().ok()?;
+                parent.is_dir().then_some(parent)
+            }) {
+                directories.insert(parent);
             }
         }
         let info = identity.common.join("info");
@@ -850,7 +860,7 @@ fn run_input(
     // A launch error means the helper never started. Once it has started,
     // report its observed outcome without retrying Git.
     let (mut child, control) = if input.is_none()
-        && let Ok(Some((child, control))) = crate::git_child::start(command)
+        && let Some((child, control)) = crate::git_child::start(command)
     {
         (child, Some(control))
     } else {

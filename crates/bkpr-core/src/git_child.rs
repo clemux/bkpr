@@ -16,6 +16,7 @@ use std::{
 
 const MODE: &str = "--internal-git-exec";
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static FALLBACK_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Enable re-execution of the daemon's running image for no-input Git commands.
 pub fn configure() {
@@ -69,11 +70,11 @@ fn exec(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     Err(Command::new("git").args(args).exec())
 }
 
-pub(crate) fn start(command: &Command) -> io::Result<Option<(Child, UnixStream)>> {
+pub(crate) fn start(command: &Command) -> Option<(Child, UnixStream)> {
     if !ENABLED.load(Relaxed) || command.get_program() != "git" {
-        return Ok(None);
+        return None;
     }
-    let (parent, child) = UnixStream::pair()?;
+    let (parent, child) = UnixStream::pair().inspect_err(report_fallback).ok()?;
     // The executing image can survive deletion or replacement of its path.
     // The new child still refers to that image when it begins this exec.
     let mut launcher = Command::new("/proc/self/exe");
@@ -97,7 +98,13 @@ pub(crate) fn start(command: &Command) -> io::Result<Option<(Child, UnixStream)>
     if let Some(directory) = command.get_current_dir() {
         launcher.current_dir(directory);
     }
-    Ok(Some((launcher.spawn()?, parent)))
+    Some((launcher.spawn().inspect_err(report_fallback).ok()?, parent))
+}
+
+fn report_fallback(error: &io::Error) {
+    if !FALLBACK_REPORTED.swap(true, Relaxed) {
+        eprintln!("bkprd: Git helper could not start, using direct Git execution: {error}");
+    }
 }
 
 pub(crate) fn confirm_exec(mut status: UnixStream, deadline: Instant) -> io::Result<()> {

@@ -282,6 +282,62 @@ fn native_watch_follows_a_symlinked_global_ignore_file() {
 }
 
 #[test]
+fn native_watch_retargets_an_external_ignore_parent_symlink() {
+    let fixture = Fixture::new();
+    fixture.git(&["init", "-b", "main"]);
+    let targets = fixture._state.path().join("ignore-targets");
+    let first = targets.join("first");
+    let second = targets.join("second");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::write(first.join("ignore"), b"ignored/\n").unwrap();
+    fs::write(second.join("ignore"), b"").unwrap();
+    let link = fixture._state.path().join("config-link");
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    fs::create_dir(fixture.repo.path().join("ignored")).unwrap();
+    fs::write(fixture.repo.path().join("ignored/one"), "one\n").unwrap();
+    let excludes = link.join("ignore");
+    let config = fixture._state.path().join("include");
+    fs::write(
+        &config,
+        format!("[core]\n\texcludesFile = {}\n", excludes.display()),
+    )
+    .unwrap();
+    fixture.git(&[
+        "config",
+        "--local",
+        "include.path",
+        config.to_str().unwrap(),
+    ]);
+    fixture.git(&["symbolic-ref", "HEAD", "refs/heads/armed"]);
+    fixture.wait(|project| {
+        project.state == ProjectState::Ready
+            && project.repository.as_ref().is_some_and(|repository| {
+                repository.branch.as_deref() == Some("armed") && repository.untracked_files == 0
+            })
+    });
+
+    let replacement = fixture._state.path().join("replacement-link");
+    std::os::unix::fs::symlink(&second, &replacement).unwrap();
+    fs::rename(&replacement, &link).unwrap();
+    fixture.wait(|project| {
+        project.state == ProjectState::Ready
+            && project
+                .repository
+                .as_ref()
+                .is_some_and(|repository| repository.untracked_files == 1)
+    });
+    fs::write(second.join("ignore"), b"ignored/\n").unwrap();
+    fixture.wait(|project| {
+        project.state == ProjectState::Ready
+            && project
+                .repository
+                .as_ref()
+                .is_some_and(|repository| repository.untracked_files == 0)
+    });
+}
+
+#[test]
 fn native_watch_follows_a_relative_gitconfig_include_outside_git_dir() {
     let fixture = Fixture::new();
     fixture.git(&["init", "-b", "main"]);

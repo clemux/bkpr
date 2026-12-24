@@ -29,6 +29,7 @@ pub mod resource_telemetry;
 pub mod save_telemetry;
 mod search;
 mod selection;
+pub mod spawn_telemetry;
 mod ssh_agent;
 pub mod transport;
 mod writer;
@@ -1758,7 +1759,9 @@ fn run_pane(
         let terminal = Terminal::new(spec.size)?;
         #[cfg(target_os = "linux")]
         let _process_observation = harness_process::ObservationLease::acquire()?;
-        let raw_child = pair.slave.spawn_command(cmd)?;
+        let raw_child = spawn_telemetry::measure(spawn_telemetry::Source::PaneProgram, || {
+            pair.slave.spawn_command(cmd)
+        })?;
         drop(pair.slave);
         let pid = raw_child.process_id();
         *shared.root.lock().unwrap() =

@@ -75,6 +75,7 @@ impl Reader<'_> {
             git::command(self.cwd).args(args),
             self.deadline.min(Instant::now() + Duration::from_secs(3)),
             self.cancel,
+            crate::spawn_telemetry::Source::ci_git(args[0]),
         )?;
         if absent
             .iter()

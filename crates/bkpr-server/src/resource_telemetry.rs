@@ -6,6 +6,7 @@ use bkpr_core::{
     request_telemetry::{self, TimingSnapshot},
     resource_telemetry::{self, ScanSnapshot},
     save_telemetry::{self, SaveSnapshot},
+    spawn_telemetry::{self, SpawnSnapshot},
 };
 use opentelemetry::{
     KeyValue,
@@ -111,6 +112,7 @@ struct Telemetry {
     _save_metrics: SaveMetrics,
     _request_metrics: TimingMetrics,
     _wait_metrics: TimingMetrics,
+    _spawn_metrics: SpawnMetrics,
     collection_wall: Gauge<f64>,
     output_bytes: Counter<u64>,
     previous_output_bytes: u64,
@@ -194,6 +196,7 @@ impl Telemetry {
                 "wait.site",
                 request_telemetry::waits,
             ),
+            _spawn_metrics: SpawnMetrics::new(&meter),
             collection_wall: meter
                 .f64_gauge("bkpr.telemetry.collect.duration")
                 .with_unit("s")
@@ -306,6 +309,53 @@ impl SaveMetrics {
                         value(save),
                         &[KeyValue::new("registry.save.cause", save.cause)],
                     );
+                }
+            })
+            .build()
+    }
+}
+
+struct SpawnMetrics {
+    _attempts: ObservableCounter<u64>,
+    _failures: ObservableCounter<u64>,
+    _wall: ObservableCounter<f64>,
+}
+
+impl SpawnMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            _attempts: Self::counter(meter, "bkpr.program.spawn.attempts", |s| s.attempts),
+            _failures: Self::counter(meter, "bkpr.program.spawn.failures", |s| s.failures),
+            _wall: meter
+                .f64_observable_counter("bkpr.program.spawn.wall")
+                .with_unit("s")
+                .with_callback(|observer| {
+                    for sample in spawn_telemetry::snapshots() {
+                        observer.observe(sample.elapsed_us as f64 / 1e6, &Self::labels(&sample));
+                    }
+                })
+                .build(),
+        }
+    }
+
+    fn labels(sample: &SpawnSnapshot) -> [KeyValue; 3] {
+        [
+            KeyValue::new("program.owner", sample.owner),
+            KeyValue::new("program.command", sample.command),
+            KeyValue::new("program.trigger", sample.trigger),
+        ]
+    }
+
+    fn counter(
+        meter: &Meter,
+        name: &'static str,
+        value: fn(&SpawnSnapshot) -> u64,
+    ) -> ObservableCounter<u64> {
+        meter
+            .u64_observable_counter(name)
+            .with_callback(move |observer| {
+                for sample in spawn_telemetry::snapshots() {
+                    observer.observe(value(&sample), &Self::labels(&sample));
                 }
             })
             .build()

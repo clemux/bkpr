@@ -201,7 +201,15 @@ fn bounded_child_deadline_kills_and_reaps_the_actual_process() {
     child
         .args(["-c", "echo $$ > \"$1\"; exec sleep 60", "fixture"])
         .arg(&pid_file);
-    assert!(run(&mut child, Instant::now() + Duration::from_secs(1), &cancel).is_err());
+    assert!(
+        run(
+            &mut child,
+            Instant::now() + Duration::from_secs(1),
+            &cancel,
+            crate::spawn_telemetry::Source::ProjectGit,
+        )
+        .is_err()
+    );
     let pid: i32 = fs::read_to_string(pid_file)
         .unwrap()
         .trim()

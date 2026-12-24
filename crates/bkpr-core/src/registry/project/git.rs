@@ -66,6 +66,7 @@ impl<'a> Git<'a> {
             &mut command,
             self.deadline.min(Instant::now() + CHILD_TIMEOUT),
             self.cancel,
+            crate::spawn_telemetry::Source::ProjectGit,
         )
     }
     fn required(&self, args: &[&str]) -> Result<Vec<u8>> {
@@ -303,6 +304,7 @@ impl<'a> Git<'a> {
             Some(&tracked),
             self.deadline.min(Instant::now() + CHILD_TIMEOUT),
             self.cancel,
+            crate::spawn_telemetry::Source::ProjectGit,
         )?;
         ensure!(
             output.status.success(),
@@ -794,14 +796,20 @@ fn nonblocking(fd: i32) -> Result<()> {
     );
     Ok(())
 }
-pub(crate) fn run(command: &mut Command, deadline: Instant, cancel: &AtomicBool) -> Result<Output> {
-    run_input(command, None, deadline, cancel)
+pub(crate) fn run(
+    command: &mut Command,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    source: crate::spawn_telemetry::Source,
+) -> Result<Output> {
+    run_input(command, None, deadline, cancel, source)
 }
 fn run_input(
     command: &mut Command,
     input: Option<&[u8]>,
     deadline: Instant,
     cancel: &AtomicBool,
+    source: crate::spawn_telemetry::Source,
 ) -> Result<Output> {
     command
         .stdin(if input.is_some() {
@@ -825,8 +833,7 @@ fn run_input(
             Ok(())
         });
     }
-    let mut child = command
-        .spawn()
+    let mut child = crate::spawn_telemetry::measure(source, || command.spawn())
         .context("starting local Git metadata command")?;
     let result = (|| {
         let mut stdout = child.stdout.take().unwrap();

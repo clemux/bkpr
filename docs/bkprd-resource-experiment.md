@@ -69,6 +69,13 @@ The resource identifies `bkprd` by `daemon_id`, `service.instance.id` and
   saves and elapsed seconds through directory sync. The cause label
   distinguishes startup, migration, other registry mutations, directory
   observation, recovery title observation, and a batch that changed both.
+- `bkpr.program.spawn.attempts`, `failures` and `wall` measure the call to
+  start a project, CI or pane process. The owner, command and trigger labels
+  distinguish Git metadata work, CI source discovery (`git rev-parse`,
+  `git config`, `git remote` or another Git operation), CI provider batches
+  (`gh graphql`) and PTY launches. The metric contains no arguments or user
+  command names. Successful starts equal attempts minus failures. Wall time
+  ends when the start call returns.
 
 Thread roles, scan paths and command classes are bounded metric labels. Pane
 UUIDs appear only on the capped collection span events. Exports contain byte

@@ -1116,7 +1116,10 @@ mod portable {
                 Ok(())
             });
         }
-        let child = command.spawn()?;
+        let child =
+            crate::spawn_telemetry::measure(crate::spawn_telemetry::Source::CiGraphql, || {
+                command.spawn()
+            })?;
         Ok(Pending {
             child,
             stdout,

@@ -40,16 +40,28 @@ pub(super) enum WatchedFile {
     IgnoreRules,
 }
 
-fn watch_configuration(files: &mut BTreeMap<PathBuf, WatchedFile>, path: PathBuf) {
-    if files.get(&path) == Some(&WatchedFile::Configuration) {
-        return;
+fn watch_file(files: &mut BTreeMap<PathBuf, WatchedFile>, path: PathBuf, kind: WatchedFile) {
+    // Watch the entry itself for replacement and its resolved target for edits
+    // through another directory. Canonical parents avoid duplicate native watches.
+    let location = path
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| {
+            let relative = path.strip_prefix(ancestor).ok()?;
+            let parent = ancestor.canonicalize().ok()?;
+            parent.is_dir().then(|| parent.join(relative))
+        })
+        .unwrap_or_else(|| path.clone());
+    for path in std::iter::once(location).chain(path.canonicalize().ok()) {
+        files
+            .entry(path)
+            .and_modify(|previous| {
+                if kind == WatchedFile::Configuration {
+                    *previous = kind;
+                }
+            })
+            .or_insert(kind);
     }
-    if let Ok(resolved) = path.canonicalize()
-        && resolved != path
-    {
-        files.insert(resolved, WatchedFile::Configuration);
-    }
-    files.insert(path, WatchedFile::Configuration);
 }
 
 pub(super) struct Git<'a> {
@@ -655,7 +667,7 @@ impl<'a> Git<'a> {
                 }
             }
         }
-        external_files.insert(excludes, WatchedFile::IgnoreRules);
+        watch_file(&mut external_files, excludes, WatchedFile::IgnoreRules);
         // Configuration includes and global ignore files can live outside this
         // repository. Exact file matching avoids waking Git for unrelated home,
         // /etc or XDG directory writes; parent watches survive atomic replacement.
@@ -666,13 +678,14 @@ impl<'a> Git<'a> {
             origins.next().context("missing Git configuration key")?;
             if let Some(path) = origin.strip_prefix(b"file:") {
                 let path = PathBuf::from(OsString::from_vec(path.to_vec()));
-                watch_configuration(
+                watch_file(
                     &mut external_files,
                     if path.is_absolute() {
                         path
                     } else {
                         self.cwd.join(path)
                     },
+                    WatchedFile::Configuration,
                 );
                 ensure!(
                     directories.len() + external_files.len() <= MAX_DIRECTORIES,
@@ -681,13 +694,21 @@ impl<'a> Git<'a> {
             }
         }
         if let Some(home) = std::env::var_os("HOME") {
-            watch_configuration(&mut external_files, PathBuf::from(home).join(".gitconfig"));
+            watch_file(
+                &mut external_files,
+                PathBuf::from(home).join(".gitconfig"),
+                WatchedFile::Configuration,
+            );
         }
         if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         {
-            watch_configuration(&mut external_files, config.join("git/config"));
+            watch_file(
+                &mut external_files,
+                config.join("git/config"),
+                WatchedFile::Configuration,
+            );
         }
         for file in external_files.keys() {
             self.check()?;

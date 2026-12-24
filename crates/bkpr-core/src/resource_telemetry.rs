@@ -367,7 +367,7 @@ pub(crate) fn scan<K, V>(
     result
 }
 
-fn thread_cpu_us() -> Option<u64> {
+pub(crate) fn thread_cpu_us() -> Option<u64> {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

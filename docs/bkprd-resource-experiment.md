@@ -82,6 +82,11 @@ state changes without the URL. Every five seconds the worker samples:
   saves and elapsed seconds through directory sync. The cause label
   distinguishes startup, migration, other registry mutations, directory
   observation, recovery title observation, and a batch that changed both.
+  `bkpr.registry.save.cpu` measures thread CPU during the durable write
+  and `bkpr.registry.save.cpu_samples` counts valid clock readings.
+  The `thread.role` label separates the `bkpr-processes` observer
+  (`harness_discovery`) from other callers. Compare its save CPU with
+  the CPU for that thread role over the same measurement window.
 - `bkpr.program.spawn.attempts`, `failures` and `wall` measure the call to
   start a project, CI or pane process. The owner, command and trigger labels
   distinguish Git metadata work, CI source discovery (`git rev-parse`,

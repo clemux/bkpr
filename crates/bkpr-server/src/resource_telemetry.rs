@@ -9,7 +9,7 @@ use bkpr_core::{
     diagnostics,
     request_telemetry::TimingSnapshot,
     resource_telemetry::{self, Measurements, ScanSnapshot},
-    save_telemetry::SaveSnapshot,
+    save_telemetry::{SaveCpuSnapshot, SaveSnapshot},
     spawn_telemetry::SpawnSnapshot,
 };
 use opentelemetry::{
@@ -412,6 +412,8 @@ struct SaveMetrics {
     _failures: ObservableCounter<u64>,
     _bytes: ObservableCounter<u64>,
     _wall: ObservableCounter<f64>,
+    _cpu: ObservableCounter<f64>,
+    _cpu_samples: ObservableCounter<u64>,
 }
 
 impl SaveMetrics {
@@ -441,19 +443,62 @@ impl SaveMetrics {
             _wall: meter
                 .f64_observable_counter("bkpr.registry.save.wall")
                 .with_unit("s")
+                .with_callback({
+                    let measurements = measurements.clone();
+                    move |observer| {
+                        for save in measurements
+                            .registry_saves()
+                            .filter(|save| save.attempts > 0)
+                        {
+                            observer.observe(
+                                save.elapsed_us as f64 / 1e6,
+                                &[KeyValue::new("registry.save.cause", save.cause)],
+                            );
+                        }
+                    }
+                })
+                .build(),
+            _cpu: meter
+                .f64_observable_counter("bkpr.registry.save.cpu")
+                .with_unit("s")
+                .with_callback({
+                    let measurements = measurements.clone();
+                    move |observer| {
+                        for (cpu, attributes) in Self::cpu_saves(&measurements) {
+                            observer.observe(cpu.elapsed_us as f64 / 1e6, &attributes);
+                        }
+                    }
+                })
+                .build(),
+            _cpu_samples: meter
+                .u64_observable_counter("bkpr.registry.save.cpu_samples")
+                .with_unit("{save}")
                 .with_callback(move |observer| {
-                    for save in measurements
-                        .registry_saves()
-                        .filter(|save| save.attempts > 0)
-                    {
-                        observer.observe(
-                            save.elapsed_us as f64 / 1e6,
-                            &[KeyValue::new("registry.save.cause", save.cause)],
-                        );
+                    for (cpu, attributes) in Self::cpu_saves(&measurements) {
+                        observer.observe(cpu.samples, &attributes);
                     }
                 })
                 .build(),
         }
+    }
+
+    fn cpu_saves(
+        measurements: &Measurements,
+    ) -> impl Iterator<Item = (SaveCpuSnapshot, [KeyValue; 2])> + '_ {
+        measurements.registry_saves().flat_map(|save| {
+            save.cpu
+                .into_iter()
+                .filter(|cpu| cpu.samples > 0)
+                .map(move |cpu| {
+                    (
+                        cpu,
+                        [
+                            KeyValue::new("registry.save.cause", save.cause),
+                            KeyValue::new("thread.role", cpu.thread_role),
+                        ],
+                    )
+                })
+        })
     }
 
     fn counter(

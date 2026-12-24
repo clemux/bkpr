@@ -25,6 +25,8 @@ pub mod registry;
 pub mod request_telemetry;
 #[cfg(feature = "resource-telemetry")]
 pub mod resource_telemetry;
+#[cfg(feature = "resource-telemetry")]
+pub mod save_telemetry;
 mod search;
 mod selection;
 mod ssh_agent;

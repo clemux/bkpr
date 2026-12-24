@@ -534,7 +534,7 @@ fn real_shell_directory_transitions_persist_raw_bytes_and_survive_crash_checkpoi
     // A second private registry consumes the pre-shutdown checkpoint: this models
     // restart after abrupt loss without allowing teardown to refresh the saved CWD.
     let restart = private_tempdir();
-    persist(restart.path(), &durable).unwrap();
+    persist(restart.path(), &durable, SaveCause::Mutation).unwrap();
     let reopened = Registry::open(restart.path()).unwrap();
     reopened
         .bootstrap(sentinel_spec(&fixture.home("ignored")))

@@ -914,7 +914,7 @@ impl Registry {
             record.registry.revision = next_revision(record.registry.revision)?;
         }
         if stopped || fresh || coordinator_checkpoint.is_some() {
-            persist(root, &record)?;
+            persist(root, &record, SaveCause::Startup)?;
         }
         let pending_coordinators = coordinator_checkpoint
             .filter(|checkpoint| checkpoint.session_id == session.session_id)
@@ -3916,7 +3916,7 @@ fn read_record(root: &Path) -> Result<Option<Record>> {
         check_record_size(&record)?;
     }
     if predates_chat {
-        persist(root, &record)?;
+        persist(root, &record, SaveCause::Migration)?;
     }
     Ok(Some(record))
 }
@@ -3968,18 +3968,39 @@ impl Write for RecordSize {
         Ok(())
     }
 }
-fn persist(root: &Path, record: &Record) -> Result<()> {
-    persist_with_directory_sync(root, record, |root| File::open(root)?.sync_all())
+/// Source of a durable registry save, independent of stored content.
+#[derive(Clone, Copy)]
+pub(crate) enum SaveCause {
+    Startup,
+    Migration,
+    Mutation,
+    Directory,
+    RecoveryTitle,
+    DirectoryAndRecoveryTitle,
+}
+
+fn persist(root: &Path, record: &Record, cause: SaveCause) -> Result<()> {
+    #[cfg(not(feature = "resource-telemetry"))]
+    let _ = cause;
+    #[cfg(feature = "resource-telemetry")]
+    let started = crate::save_telemetry::start();
+    let result = persist_with_directory_sync(root, record, |root| File::open(root)?.sync_all());
+    #[cfg(feature = "resource-telemetry")]
+    if let Some(started) = started {
+        crate::save_telemetry::finish(started, cause, result.as_ref().ok().copied());
+    }
+    result.map(|_| ())
 }
 fn persist_with_directory_sync(
     root: &Path,
     record: &Record,
     sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<()> {
+) -> Result<u64> {
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(temporary.as_file_mut(), &durable_record(record))?;
     temporary.as_file_mut().flush()?;
-    if temporary.as_file().metadata()?.len() > MAX_RECORD {
+    let bytes = temporary.as_file().metadata()?.len();
+    if bytes > MAX_RECORD {
         check_record_size(record)?;
     }
     temporary.as_file().sync_all()?;
@@ -3990,7 +4011,7 @@ fn persist_with_directory_sync(
     } else {
         synced?;
     }
-    Ok(())
+    Ok(bytes)
 }
 fn project_title(state: &State, id: &str, title: &mut String) {
     if state.record.automatic_titles.contains(id)
@@ -4107,7 +4128,17 @@ fn commit(
 }
 fn commit_projected<T>(
     inner: &Inner,
+    next: Record,
+    publish: impl FnOnce(&mut State),
+    response: impl FnOnce(&State) -> T,
+) -> Result<T> {
+    commit_for(inner, next, SaveCause::Mutation, publish, response)
+}
+
+fn commit_for<T>(
+    inner: &Inner,
     mut next: Record,
+    cause: SaveCause,
     publish: impl FnOnce(&mut State),
     response: impl FnOnce(&State) -> T,
 ) -> Result<T> {
@@ -4129,7 +4160,7 @@ fn commit_projected<T>(
                 .context("storage test barrier was not released")?;
         }
     }
-    if let Err(error) = persist(&inner.root, &next) {
+    if let Err(error) = persist(&inner.root, &next, cause) {
         let mut state = inner.state.lock().unwrap();
         state.durability_error = Some(format!("{error:#}"));
         inner.changed.notify_all();

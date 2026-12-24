@@ -64,6 +64,11 @@ The resource identifies `bkprd` by `daemon_id`, `service.instance.id` and
   permits, channel admission and store checkout. The two mutex labels measure
   time up through lock acquisition. The permit and checkout labels include
   their own condition waits and may overlap with the mutex timings.
+- `bkpr.registry.save.attempts`, `failures`, `bytes` and `wall` count completed
+  registry save attempts, unsuccessful attempts, bytes in confirmed durable
+  saves and elapsed seconds through directory sync. The cause label
+  distinguishes startup, migration, other registry mutations, directory
+  observation, recovery title observation, and a batch that changed both.
 
 Thread roles, scan paths and command classes are bounded metric labels. Pane
 UUIDs appear only on the capped collection span events. Exports contain byte

@@ -5,6 +5,7 @@ use bkpr_core::{
     pane_telemetry,
     request_telemetry::{self, TimingSnapshot},
     resource_telemetry::{self, ScanSnapshot},
+    save_telemetry::{self, SaveSnapshot},
 };
 use opentelemetry::{
     KeyValue,
@@ -107,6 +108,7 @@ struct Telemetry {
     _metrics: SdkMeterProvider,
     traces: SdkTracerProvider,
     scans: ScanMetrics,
+    _save_metrics: SaveMetrics,
     _request_metrics: TimingMetrics,
     _wait_metrics: TimingMetrics,
     collection_wall: Gauge<f64>,
@@ -177,6 +179,7 @@ impl Telemetry {
             _metrics: metrics,
             traces,
             scans: ScanMetrics::new(&meter),
+            _save_metrics: SaveMetrics::new(&meter),
             _request_metrics: TimingMetrics::new(
                 &meter,
                 "bkpr.request.attempts",
@@ -253,6 +256,59 @@ impl Telemetry {
         self.collection_wall
             .record(start.elapsed().as_secs_f64(), &[]);
         span.end();
+    }
+}
+
+struct SaveMetrics {
+    _attempts: ObservableCounter<u64>,
+    _failures: ObservableCounter<u64>,
+    _bytes: ObservableCounter<u64>,
+    _wall: ObservableCounter<f64>,
+}
+
+impl SaveMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            _attempts: Self::counter(meter, "bkpr.registry.save.attempts", "{save}", |s| {
+                s.attempts
+            }),
+            _failures: Self::counter(meter, "bkpr.registry.save.failures", "{save}", |s| {
+                s.failures
+            }),
+            _bytes: Self::counter(meter, "bkpr.registry.save.bytes", "By", |s| s.bytes),
+            _wall: meter
+                .f64_observable_counter("bkpr.registry.save.wall")
+                .with_unit("s")
+                .with_callback(|observer| {
+                    for save in save_telemetry::saves().filter(|save| save.attempts > 0) {
+                        observer.observe(
+                            save.elapsed_us as f64 / 1e6,
+                            &[KeyValue::new("registry.save.cause", save.cause)],
+                        );
+                    }
+                })
+                .build(),
+        }
+    }
+
+    fn counter(
+        meter: &Meter,
+        name: &'static str,
+        unit: &'static str,
+        value: fn(SaveSnapshot) -> u64,
+    ) -> ObservableCounter<u64> {
+        meter
+            .u64_observable_counter(name)
+            .with_unit(unit)
+            .with_callback(move |observer| {
+                for save in save_telemetry::saves().filter(|save| save.attempts > 0) {
+                    observer.observe(
+                        value(save),
+                        &[KeyValue::new("registry.save.cause", save.cause)],
+                    );
+                }
+            })
+            .build()
     }
 }
 

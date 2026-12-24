@@ -158,14 +158,27 @@ impl Registry {
                 next.automatic.insert(id.clone(), descriptor.clone());
             }
         }
+        let cause = if accepted.is_empty() {
+            SaveCause::RecoveryTitle
+        } else if titles.is_empty() {
+            SaveCause::Directory
+        } else {
+            SaveCause::DirectoryAndRecoveryTitle
+        };
         next.recovery_titles.extend(titles);
         next.registry.revision = next_revision(next.registry.revision)?;
         validate_record(&next)?;
-        commit(&self.inner, next, |state| {
-            for (id, _, _) in accepted {
-                state.pending_directories.remove(&id);
-            }
-        })?;
+        commit_for(
+            &self.inner,
+            next,
+            cause,
+            |state| {
+                for (id, _, _) in accepted {
+                    state.pending_directories.remove(&id);
+                }
+            },
+            registry_snapshot,
+        )?;
         Ok(())
     }
 }

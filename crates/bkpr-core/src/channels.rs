@@ -27,6 +27,8 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod thumbnail;
+#[cfg(feature = "resource-telemetry")]
+mod trace;
 
 const MAX_REQUESTS: usize = 16;
 const MAX_SUBSCRIBERS: usize = 16;

@@ -413,6 +413,7 @@ dependencies = [
  "libc",
  "mio",
  "notify",
+ "opentelemetry",
  "png",
  "portable-pty",
  "pulldown-cmark",

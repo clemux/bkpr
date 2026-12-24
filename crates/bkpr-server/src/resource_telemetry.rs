@@ -14,6 +14,7 @@ use bkpr_core::{
 };
 use opentelemetry::{
     KeyValue,
+    global::BoxedTracer,
     metrics::{Counter, Gauge, Meter, MeterProvider, ObservableCounter, ObservableGauge},
     trace::{Span, Tracer, TracerProvider},
 };
@@ -38,6 +39,7 @@ use url::Url;
 
 const INTERVAL: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(2);
+const CHANNEL_TRACE_SCOPE: &str = "bkprd.channels";
 
 fn report(message: &str) {
     let _ = writeln!(io::stderr(), "bkprd: {message}");
@@ -167,6 +169,9 @@ struct Telemetry {
     _spawn_metrics: SpawnMetrics,
     _ci_passes: ObservableCounter<u64>,
     _ci_equivalent: ObservableCounter<u64>,
+    _channel_span_budget: ObservableCounter<u64>,
+    _channel_observations: ObservableCounter<u64>,
+    _channel_exports: ObservableCounter<u64>,
     collection_wall: Gauge<f64>,
     output_bytes: Counter<u64>,
     previous_output_bytes: u64,
@@ -225,7 +230,6 @@ impl Telemetry {
             ])
             .build();
         let exporting = Arc::new(AtomicBool::new(true));
-        let measurements = Arc::new(Measurements::default());
         let metrics = SdkMeterProvider::builder()
             .with_resource(resource.clone())
             .with_reader(
@@ -237,19 +241,37 @@ impl Telemetry {
                 .build(),
             )
             .build();
-        let processor =
-            BatchSpanProcessor::builder(exporter::Exporter::new(span_exporter, exporting.clone()))
-                .with_batch_config(
-                    BatchConfigBuilder::default()
-                        .with_max_queue_size(32)
-                        .build(),
-                )
-                .build();
+        let channel_exports = Arc::new(exporter::ChannelExports::default());
+        let processor = BatchSpanProcessor::builder(
+            exporter::Exporter::new(span_exporter, exporting.clone())
+                .with_channel_counts(channel_exports.clone()),
+        )
+        .with_batch_config(
+            BatchConfigBuilder::default()
+                .with_max_queue_size(64)
+                .with_scheduled_delay(Duration::from_secs(1))
+                .build(),
+        )
+        .build();
         let traces = SdkTracerProvider::builder()
             .with_resource(resource)
             .with_span_processor(processor)
             .build();
+        let measurements = Arc::new(Measurements::with_channel_tracer(BoxedTracer::new(
+            Box::new(traces.tracer(CHANNEL_TRACE_SCOPE)),
+        )));
         let meter = metrics.meter("bkprd.resource");
+        let channel_span_budget = meter
+            .u64_observable_counter("bkpr.channel.trace.spans")
+            .with_callback({
+                let measurements = measurements.clone();
+                move |observer| {
+                    for (result, count) in measurements.channel_span_counts() {
+                        observer.observe(count, &[KeyValue::new("trace.selection", result)]);
+                    }
+                }
+            })
+            .build();
         Ok(Self {
             metrics,
             traces,
@@ -283,9 +305,26 @@ impl Telemetry {
             _ci_equivalent: ci_counter(
                 &meter,
                 "bkpr.ci.discovery.equivalent",
-                measurements,
+                measurements.clone(),
                 |sample| sample.equivalent,
             ),
+            _channel_span_budget: channel_span_budget,
+            _channel_observations: meter
+                .u64_observable_counter("bkpr.channel.trace.observations")
+                .with_callback(move |observer| {
+                    for (event, count) in measurements.channel_trace_observations() {
+                        observer.observe(count, &[KeyValue::new("channel.observation", event)]);
+                    }
+                })
+                .build(),
+            _channel_exports: meter
+                .u64_observable_counter("bkpr.channel.trace.exports")
+                .with_callback(move |observer| {
+                    for (result, count) in channel_exports.counts() {
+                        observer.observe(count, &[KeyValue::new("trace.export", result)]);
+                    }
+                })
+                .build(),
             collection_wall: meter
                 .f64_gauge("bkpr.telemetry.collect.duration")
                 .with_unit("s")
@@ -305,6 +344,7 @@ impl Telemetry {
     }
 
     fn sample(&mut self) {
+        self.measurements.renew_channel_span_budget();
         let start = Instant::now();
         let mut span = self
             .traces

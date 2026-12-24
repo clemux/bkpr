@@ -1,6 +1,7 @@
 //! Opt-in, bounded measurements of the existing process scans.
 
 use crate::{
+    channel_tracing::Tracing,
     ci_telemetry::{DiscoveryCounters, DiscoverySnapshot},
     request_telemetry::{RequestCounters, TimingSnapshot},
     save_telemetry::{SaveSnapshot, Saves},
@@ -39,6 +40,7 @@ pub struct Measurements {
     pub(crate) saves: Saves,
     pub(crate) spawns: Spawns,
     pub(crate) ci: DiscoveryCounters,
+    pub(crate) channel_tracing: Tracing,
 }
 
 impl Default for Measurements {
@@ -53,6 +55,7 @@ impl Default for Measurements {
             saves: Saves::default(),
             spawns: Spawns::default(),
             ci: DiscoveryCounters::default(),
+            channel_tracing: Tracing::default(),
         }
     }
 }
@@ -73,6 +76,14 @@ pub fn set_active(measurements: Option<Arc<Measurements>>) {
 
 pub(crate) fn active() -> Option<Arc<Measurements>> {
     ENABLED.load(Relaxed).then(|| ACTIVE.load_full()).flatten()
+}
+
+pub(crate) fn is_active(expected: &Arc<Measurements>) -> bool {
+    ENABLED.load(Relaxed)
+        && ACTIVE
+            .load()
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, expected))
 }
 
 pub(crate) fn record(update: impl FnOnce(&Measurements)) {
@@ -265,6 +276,29 @@ impl Measurements {
     /// PTY output bytes read while measurements were enabled, before forwarding.
     pub fn output_bytes(&self) -> u64 {
         self.output_bytes.load(Relaxed)
+    }
+
+    /// Create fresh counters and attach a channel tracer for this generation.
+    pub fn with_channel_tracer(tracer: opentelemetry::global::BoxedTracer) -> Self {
+        let mut measurements = Self::default();
+        measurements.channel_tracing.tracer = Some(tracer);
+        measurements
+    }
+
+    /// Open the channel span budget for the next export interval.
+    pub fn renew_channel_span_budget(&self) {
+        self.channel_tracing.reset_budget();
+    }
+
+    /// Cumulative channel spans selected and omitted by the interval budget.
+    pub fn channel_span_counts(&self) -> [(&'static str, u64); 2] {
+        let [sampled, limited] = self.channel_tracing.counters();
+        [("selected", sampled), ("rate_limited", limited)]
+    }
+
+    /// Counts of authenticated native posts and durable wake transitions.
+    pub fn channel_trace_observations(&self) -> [(&'static str, u64); 3] {
+        self.channel_tracing.observations()
     }
 
     /// Timing totals for decoded native operations, including returned errors.

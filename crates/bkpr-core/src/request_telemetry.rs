@@ -306,6 +306,26 @@ pub(crate) struct Timer {
     timed: Timed,
 }
 
+impl Timer {
+    pub(crate) fn post_trace(&self) -> Option<crate::channel_tracing::PostScope> {
+        let Timed::Request(kind) = self.timed else {
+            return None;
+        };
+        match kind {
+            RequestKind::ChannelRequestPost
+            | RequestKind::ChannelRequestPostUser
+            | RequestKind::ChannelRequestPostUserWithCoordinator
+            | RequestKind::AgentRequestChannelDirectPost => {
+                Some(crate::channel_tracing::PostScope::admit(
+                    self.measurements.clone(),
+                    RequestKind::LABELS[kind as usize],
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Drop for Timer {
     fn drop(&mut self) {
         let elapsed_us = self

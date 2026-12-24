@@ -200,6 +200,21 @@ impl Store {
         }
         recheck()?;
         tx.commit()?;
+        #[cfg(feature = "resource-telemetry")]
+        if let Some(measurements) = crate::resource_telemetry::active() {
+            let tracing = &measurements.channel_tracing;
+            tracing.observe(crate::channel_tracing::Observation::WakeClaim);
+            if let Some(links) = &mut self.wake_links {
+                links.claimed(
+                    tracing,
+                    claim,
+                    items.iter().map(|item| &item.id),
+                    pending_count,
+                );
+            }
+        } else {
+            self.wake_links = None;
+        }
         Ok(Some(ChannelWake {
             batch_id: claim.batch_id.to_owned(),
             channel_id,
@@ -266,6 +281,20 @@ impl Store {
         };
         recheck()?;
         tx.commit()?;
+        #[cfg(feature = "resource-telemetry")]
+        if let Some(measurements) = crate::resource_telemetry::active() {
+            let tracing = &measurements.channel_tracing;
+            tracing.observe(crate::channel_tracing::Observation::WakeOutcome);
+            if let Some(links) = &mut self.wake_links {
+                links.settled(
+                    tracing,
+                    (launch, receiver, batch, generation),
+                    if recorded { outcome } else { "expired" },
+                );
+            }
+        } else {
+            self.wake_links = None;
+        }
         Ok(recorded)
     }
 

@@ -73,6 +73,8 @@ struct Event {
     target: Option<OpaqueId>,
     outcome: &'static str,
     transfer: Option<ResponseFailure>,
+    #[cfg(feature = "resource-telemetry")]
+    trace_id: Option<[u8; 16]>,
 }
 
 /// Body-free response failure accounting for one framed write or transfer stage.
@@ -142,7 +144,14 @@ struct Recorder {
 }
 impl Recorder {
     fn record(&self, operation: &'static str, target: Option<&str>, outcome: &'static str) {
-        self.record_event(operation, target, outcome, None);
+        self.record_event(
+            operation,
+            target,
+            outcome,
+            None,
+            #[cfg(feature = "resource-telemetry")]
+            None,
+        );
     }
     fn record_event(
         &self,
@@ -150,6 +159,7 @@ impl Recorder {
         target: Option<&str>,
         outcome: &'static str,
         transfer: Option<ResponseFailure>,
+        #[cfg(feature = "resource-telemetry")] trace_id: Option<[u8; 16]>,
     ) {
         let Ok(_admission) = self.counts.admission.try_read() else {
             self.counts.dropped.fetch_add(1, Ordering::Relaxed);
@@ -174,6 +184,8 @@ impl Recorder {
             target: parsed_target,
             outcome,
             transfer,
+            #[cfg(feature = "resource-telemetry")]
+            trace_id,
         };
         self.counts.pending.fetch_add(1, Ordering::Relaxed);
         if self.queue.try_send(event).is_err() {
@@ -194,10 +206,29 @@ pub fn record(operation: &'static str, target_id: Option<&str>, outcome: &'stati
     }
 }
 
+#[cfg(feature = "resource-telemetry")]
+pub(crate) fn traced_request(
+    operation: &'static str,
+    target: Option<&str>,
+    outcome: &'static str,
+    trace_id: Option<[u8; 16]>,
+) {
+    if let Some(recorder) = ACTIVE.get() {
+        recorder.record_event(operation, target, outcome, None, trace_id);
+    }
+}
+
 /// Record bounded body-free transfer diagnostics without changing request outcomes.
 pub(crate) fn response_failure(target_id: Option<&str>, failure: ResponseFailure) {
     if let Some(recorder) = ACTIVE.get() {
-        recorder.record_event("transport.response", target_id, "failed", Some(failure));
+        recorder.record_event(
+            "transport.response",
+            target_id,
+            "failed",
+            Some(failure),
+            #[cfg(feature = "resource-telemetry")]
+            None,
+        );
     }
 }
 /// Daemon-owned recorder lifetime; drop stops admission and requests worker shutdown.
@@ -325,6 +356,8 @@ fn run(
             target: None,
             outcome: "best_effort",
             transfer: None,
+            #[cfg(feature = "resource-telemetry")]
+            trace_id: None,
         };
         if writer.event(&session, summary, counts).is_err() {
             counts.io_failures.fetch_add(1, Ordering::Relaxed);
@@ -489,11 +522,16 @@ impl PrivateFiles {
             io_failures_total: u64,
             #[serde(skip_serializing_if = "Option::is_none")]
             transfer: Option<ResponseFailure>,
+            #[cfg(feature = "resource-telemetry")]
+            #[serde(skip_serializing_if = "Option::is_none")]
+            trace_id: Option<&'a str>,
         }
         // Fixed stack storage also bounds serialization work; no per-event heap
         // buffer, user-controlled escaping or arbitrary-length formatted values.
         let mut bytes = [0_u8; 1024];
         let mut line = std::io::Cursor::new(bytes.as_mut_slice());
+        #[cfg(feature = "resource-telemetry")]
+        let mut trace_bytes = uuid::Uuid::encode_buffer();
         serde_json::to_writer(
             &mut line,
             &Line {
@@ -505,6 +543,12 @@ impl PrivateFiles {
                 dropped_total: counts.dropped.load(Ordering::Relaxed),
                 io_failures_total: counts.io_failures.load(Ordering::Relaxed),
                 transfer: event.transfer,
+                #[cfg(feature = "resource-telemetry")]
+                trace_id: event.trace_id.map(|id| {
+                    &*uuid::Uuid::from_bytes(id)
+                        .simple()
+                        .encode_lower(&mut trace_bytes)
+                }),
             },
         )?;
         line.write_all(b"\n")?;

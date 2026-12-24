@@ -10,7 +10,7 @@ use std::{
     io::{self, Read},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -64,11 +64,36 @@ impl HttpClient for Http {
 pub(super) struct Exporter<E> {
     inner: E,
     active: Arc<AtomicBool>,
+    channel_counts: Option<Arc<ChannelExports>>,
+}
+
+#[derive(Default)]
+pub(super) struct ChannelExports {
+    sent: AtomicU64,
+    failed: AtomicU64,
+}
+
+impl ChannelExports {
+    pub(super) fn counts(&self) -> [(&'static str, u64); 2] {
+        [
+            ("sent", self.sent.load(Ordering::Relaxed)),
+            ("failed", self.failed.load(Ordering::Relaxed)),
+        ]
+    }
 }
 
 impl<E> Exporter<E> {
     pub(super) fn new(inner: E, active: Arc<AtomicBool>) -> Self {
-        Self { inner, active }
+        Self {
+            inner,
+            active,
+            channel_counts: None,
+        }
+    }
+
+    pub(super) fn with_channel_counts(mut self, counts: Arc<ChannelExports>) -> Self {
+        self.channel_counts = Some(counts);
+        self
     }
 }
 
@@ -82,7 +107,20 @@ impl<E> fmt::Debug for Exporter<E> {
 impl<E: SpanExporter> SpanExporter for Exporter<E> {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
         if self.active.load(Ordering::Acquire) {
-            self.inner.export(batch).await
+            let count = batch
+                .iter()
+                .filter(|span| span.instrumentation_scope.name() == super::CHANNEL_TRACE_SCOPE)
+                .count() as u64;
+            let result = self.inner.export(batch).await;
+            if let Some(counts) = &self.channel_counts {
+                let counter = if result.is_ok() {
+                    &counts.sent
+                } else {
+                    &counts.failed
+                };
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+            result
         } else {
             Ok(())
         }

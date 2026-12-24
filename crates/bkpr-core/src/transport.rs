@@ -697,6 +697,8 @@ impl BoundSocket {
                     let mut diagnostic = None;
                     let mut response_target = None;
                     let mut service = None;
+                    #[cfg(feature = "resource-telemetry")]
+                    let mut post_trace = None;
                     let result = (|| -> Result<Option<Payload>> {
                         let (request, reply_support, request_buffer) = incoming?;
                         #[cfg(feature = "resource-telemetry")]
@@ -705,6 +707,10 @@ impl BoundSocket {
                         pending_response = Some(reader.admit(&responses)?);
                         service = endpoint.upgrade();
                         let service = service.as_ref().context("endpoint is shutting down")?;
+                        #[cfg(feature = "resource-telemetry")]
+                        if service.registry().is_some() {
+                            post_trace = _timing.as_ref().and_then(crate::request_telemetry::Timer::post_trace);
+                        }
                         diagnostic = diagnostic_operation(&request.operation);
                         response_target = response_target_id(&request.operation);
                         let requested_subscription = match &request.operation {
@@ -755,6 +761,10 @@ impl BoundSocket {
                             observer(&request.operation);
                         }
                         dispatched = true;
+                        #[cfg(feature = "resource-telemetry")]
+                        if let Some(trace) = &post_trace {
+                            trace.dispatch();
+                        }
                         if stop {
                             closing.store(true, Ordering::Release);
                             startup.cancel();
@@ -887,16 +897,42 @@ impl BoundSocket {
                         }
                     };
                     drop(codec);
+                    #[cfg(feature = "resource-telemetry")]
+                    let traced_reply = post_trace.and_then(|trace| trace.finish(
+                        if encoding_unknown { "reply_fallback" }
+                        else if sent.is_err() { "reply_failed" }
+                        else if !reply.ok { "error_reply_written" }
+                        else { "reply_written" },
+                    ));
                     if let Some(diagnostic) = diagnostic {
                         let unknown = dispatched && (sent.is_err() || encoding_unknown)
                             || matches!(reply.failure.as_ref(), Some(RequestFailure::SessionClosing {
                                 outcome: RequestOutcome::Unknown,
                             }));
+                        let outcome = if unknown { "unknown" } else if reply.ok { diagnostic.success } else { "failed" };
+                        #[cfg(not(feature = "resource-telemetry"))]
                         crate::diagnostics::record(
                             diagnostic.name,
                             diagnostic.target.as_ref().map(crate::diagnostics::OpaqueId::as_str),
-                            if unknown { "unknown" } else if reply.ok { diagnostic.success } else { "failed" },
+                            outcome,
                         );
+                        #[cfg(feature = "resource-telemetry")]
+                        crate::diagnostics::traced_request(
+                            diagnostic.name,
+                            diagnostic.target.as_ref().map(crate::diagnostics::OpaqueId::as_str),
+                            outcome,
+                            if diagnostic.name == "agent.wake" {
+                                crate::channel_tracing::take_wake_diagnostic()
+                            } else {
+                                traced_reply.map(|(_, trace_id)| trace_id)
+                            },
+                        );
+                    } else {
+                        #[cfg(feature = "resource-telemetry")]
+                        if let Some((operation, trace_id)) = traced_reply {
+                            let outcome = if sent.is_err() || encoding_unknown { "unknown" } else if reply.ok { "success" } else { "failed" };
+                            crate::diagnostics::traced_request(operation, None, outcome, Some(trace_id));
+                        }
                     }
                     if sent.is_err()
                         && let Some((launch_id, receiver_id, notification_id, generation)) = subscription

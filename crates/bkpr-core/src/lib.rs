@@ -10,6 +10,8 @@ pub mod notifications;
 #[cfg(target_os = "linux")]
 mod process_tree;
 use bkpr_protocol::scene_wire;
+#[cfg(feature = "resource-telemetry")]
+mod channel_tracing;
 mod control_lease;
 pub(crate) use control_lease::ControlLease;
 mod environment;

@@ -18,8 +18,8 @@ The exporter uses the maintained OpenTelemetry Rust SDK with OTLP/HTTP. A
 blocking HTTP client on exporter threads reuses one connection pool, has a
 two-second request deadline, rejects replies larger than 64 KiB, and ignores
 proxy settings and redirects. A periodic metric reader aggregates data in
-memory and the trace batch queue
-holds at most 32 spans. The branch does not add a retry queue or send data
+memory and the trace batch queue holds at most 64 spans. The branch does not
+add a retry queue or send data
 through the local diagnostic log. Each destination has its own counters,
 providers and queues. Retiring a destination closes its export gate before
 provider shutdown. An admitted HTTP export can finish within its request
@@ -109,3 +109,28 @@ Thread roles, scan paths and command classes are bounded metric labels. Pane
 UUIDs appear only on the capped collection span events. Exports contain byte
 counts and CPU times. Raw command names, PIDs, message payloads and terminal
 contents stay local. A scan that never runs leaves its result gauges absent.
+
+## Daemon-only channel traces
+
+The `bkprd.channels` scope follows sampled authenticated posts from native
+admission through dispatch, durable commit or receipt replay, and the reply
+write. `native_authenticated` describes the registered client or managed
+launch at ingress. Channel authorization and commit keep their own checks.
+A sampled wake claim links to the sampled commits that supplied its
+exact messages and binding. A recorded wake outcome is a child of its claim.
+The session store retains those relationships in memory for up to five minutes
+and reclaims them on demand, with caps of 256 producer entries and 128 claims.
+Endpoint changes start a new tracing generation. Existing diagnostics can
+carry the trace ID of a sampled operation they describe.
+
+The daemon selects up to 16 channel spans per five-second sampling interval.
+The selected spans share the bounded SDK queue with resource collection.
+Use these counters to estimate volume and check the receiver:
+
+- `bkpr.channel.trace.observations` counts natively authenticated post attempts and
+  durable wake claims and settlements before sampling.
+- `bkpr.channel.trace.spans` counts selected spans and candidates omitted
+  by the interval budget.
+- `bkpr.channel.trace.exports` counts channel spans in successful and
+  failed OTLP export calls. Compare against selected counts after draining
+  the workload, since in-flight spans can contribute to the difference.

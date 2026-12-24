@@ -221,6 +221,8 @@ pub(crate) struct Store {
     pub(super) launch_active: Option<Arc<OnceLock<Box<super::LaunchActive>>>>,
     roles: BTreeMap<String, RoleGrant>,
     pending_role_archives: Vec<ChannelId>,
+    #[cfg(feature = "resource-telemetry")]
+    pub(super) wake_links: Option<Box<super::trace::WakeLinks>>,
 }
 
 struct StoredChannel {
@@ -464,6 +466,8 @@ impl Store {
             launch_active: None,
             roles: BTreeMap::new(),
             pending_role_archives: Vec::new(),
+            #[cfg(feature = "resource-telemetry")]
+            wake_links: None,
         })
     }
 
@@ -880,6 +884,8 @@ impl Store {
                 if let Some(receipt) =
                     self.retry_post(&authority, &post, &fingerprint, Some(&channel_id))?
                 {
+                    #[cfg(feature = "resource-telemetry")]
+                    crate::channel_tracing::replayed_post();
                     return Ok((receipt, false));
                 }
                 self.post(
@@ -1976,6 +1982,18 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        #[cfg(feature = "resource-telemetry")]
+        if let Some((generation, span)) = crate::channel_tracing::committed_post()
+            && pending_wakes
+            && !wakes.is_empty()
+        {
+            self.wake_links.get_or_insert_with(Default::default).post(
+                generation,
+                span,
+                &message.id,
+                &wakes,
+            );
+        }
         if pending_wakes {
             (routes.publish)(&wakes);
         }
@@ -2144,6 +2162,8 @@ impl Store {
         let selector = ChannelId(format!("\u{1}{launch_id}"));
         let fingerprint = fingerprint_for(&post, Some(&selector), None, None);
         if let Some(receipt) = self.retry_post(&authority, &post, &fingerprint, None)? {
+            #[cfg(feature = "resource-telemetry")]
+            crate::channel_tracing::replayed_post();
             return Ok((receipt, false));
         }
         let target = resolve_target()?;

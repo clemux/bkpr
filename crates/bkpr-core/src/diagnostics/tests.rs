@@ -20,6 +20,8 @@ fn event(time_ms: u64) -> Event {
         target: OpaqueId::new(TARGET),
         outcome: "success",
         transfer: None,
+        #[cfg(feature = "resource-telemetry")]
+        trace_id: None,
     }
 }
 fn lines(path: &Path) -> Vec<serde_json::Value> {
@@ -300,6 +302,8 @@ fn partial_response_failure_records_exact_body_free_transfer_accounting() {
             elapsed_ms: 5100,
             kind: "timeout",
         }),
+        #[cfg(feature = "resource-telemetry")]
+        None,
     );
     guard.signal_stop();
     guard.done.recv().unwrap();
@@ -312,4 +316,18 @@ fn partial_response_failure_records_exact_body_free_transfer_accounting() {
     assert_eq!(transfer["elapsed_ms"], 5100);
     assert_eq!(transfer["kind"], "timeout");
     assert_eq!(entries[0]["target_id"], TARGET);
+}
+
+#[cfg(feature = "resource-telemetry")]
+#[test]
+fn trace_id_appears_only_for_the_correlated_event() {
+    let root = private_root();
+    let (recorder, guard) = start(root.path(), SESSION, FILE_BYTES).unwrap();
+    recorder.record_event("channel.post", None, "success", None, Some([0x4a; 16]));
+    recorder.record("channel.post", None, "success");
+    guard.signal_stop();
+    guard.done.recv().unwrap();
+    let entries = lines(&root.path().join("diagnostics/events.jsonl"));
+    assert_eq!(entries[0]["trace_id"], "4a".repeat(16));
+    assert!(entries[1].get("trace_id").is_none());
 }

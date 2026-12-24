@@ -59,6 +59,8 @@ impl Registry {
                 }),
             "channel post contains a private capability"
         );
+        #[cfg(feature = "resource-telemetry")]
+        crate::channel_tracing::native_authenticated_post();
         let (response, changed) = self.inner.channels.with_delivery_store(
             &|| !connected() || self.session_end_requested(),
             &|id| self.delivery_workspace_open(id),

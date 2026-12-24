@@ -56,6 +56,14 @@ The resource identifies `bkprd` by `daemon_id`, `service.instance.id` and
   Attributions require a matching thread birth and a continuous registration
   across both samples. Each event includes a pane UUID, thread role and CPU
   seconds. The span includes the count of eligible threads over the cap.
+- `bkpr.request.attempts` and `bkpr.request.wall` measure decoded native
+  requests through handler return, including errors and deliberate waits.
+  The operation label comes from the decoded type. Frame reads, decoding
+  and response delivery have separate boundaries.
+- `bkpr.wait.attempts` and `bkpr.wait.wall` measure decode and response
+  permits, channel admission and store checkout. The two mutex labels measure
+  time up through lock acquisition. The permit and checkout labels include
+  their own condition waits and may overlap with the mutex timings.
 
 Thread roles, scan paths and command classes are bounded metric labels. Pane
 UUIDs appear only on the capped collection span events. Exports contain byte

@@ -1,5 +1,7 @@
 //! Durable session-local channels. The transport supplies each caller's authority.
 
+#[cfg(feature = "resource-telemetry")]
+use crate::request_telemetry::{self, WaitKind};
 use anyhow::{Result, ensure};
 use bkpr_protocol::channels::{
     AttachmentMediaType, AttachmentUpload, ChannelCursor, ChannelId, ChannelMentionBinding,
@@ -281,10 +283,16 @@ impl AdmissionGate {
         immediate: bool,
         cancelled: &impl Fn() -> bool,
     ) -> Result<AdmissionPermit<'a>> {
+        #[cfg(feature = "resource-telemetry")]
+        let _admission = request_telemetry::wait(WaitKind::ChannelAdmissionPermit);
         if cancelled() {
             return Err(anyhow::anyhow!("channel request cancelled"));
         }
+        #[cfg(feature = "resource-telemetry")]
+        let lock_wait = request_telemetry::wait(WaitKind::ChannelAdmissionMutex);
         let mut state = self.state.lock().unwrap();
+        #[cfg(feature = "resource-telemetry")]
+        drop(lock_wait);
         if immediate {
             if state.queue.is_empty() && state.active < self.limit {
                 state.active += 1;
@@ -923,11 +931,17 @@ impl ChannelEngine {
         deadline: Instant,
         cancelled: &impl Fn() -> bool,
     ) -> std::result::Result<StoreGuard<'_>, StoreAdmission> {
+        #[cfg(feature = "resource-telemetry")]
+        let _checkout = request_telemetry::wait(WaitKind::ChannelStoreCheckout);
         loop {
             if cancelled() {
                 return Err(StoreAdmission::Cancelled);
             }
+            #[cfg(feature = "resource-telemetry")]
+            let lock_wait = request_telemetry::wait(WaitKind::ChannelStoreMutex);
             let mut slot = self.store.lock().unwrap();
+            #[cfg(feature = "resource-telemetry")]
+            drop(lock_wait);
             if let StoreSlot::Idle(store) = &mut *slot {
                 let writer = StoreGuard {
                     engine: self,

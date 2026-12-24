@@ -3,11 +3,12 @@
 use anyhow::{Context, Result, ensure};
 use bkpr_core::{
     pane_telemetry,
+    request_telemetry::{self, TimingSnapshot},
     resource_telemetry::{self, ScanSnapshot},
 };
 use opentelemetry::{
     KeyValue,
-    metrics::{Counter, Gauge, Meter, MeterProvider, ObservableGauge},
+    metrics::{Counter, Gauge, Meter, MeterProvider, ObservableCounter, ObservableGauge},
     trace::{Span, Tracer, TracerProvider},
 };
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
@@ -106,6 +107,8 @@ struct Telemetry {
     _metrics: SdkMeterProvider,
     traces: SdkTracerProvider,
     scans: ScanMetrics,
+    _request_metrics: TimingMetrics,
+    _wait_metrics: TimingMetrics,
     collection_wall: Gauge<f64>,
     output_bytes: Counter<u64>,
     previous_output_bytes: u64,
@@ -174,6 +177,20 @@ impl Telemetry {
             _metrics: metrics,
             traces,
             scans: ScanMetrics::new(&meter),
+            _request_metrics: TimingMetrics::new(
+                &meter,
+                "bkpr.request.attempts",
+                "bkpr.request.wall",
+                "request.operation",
+                request_telemetry::operations,
+            ),
+            _wait_metrics: TimingMetrics::new(
+                &meter,
+                "bkpr.wait.attempts",
+                "bkpr.wait.wall",
+                "wait.site",
+                request_telemetry::waits,
+            ),
             collection_wall: meter
                 .f64_gauge("bkpr.telemetry.collect.duration")
                 .with_unit("s")
@@ -236,6 +253,42 @@ impl Telemetry {
         self.collection_wall
             .record(start.elapsed().as_secs_f64(), &[]);
         span.end();
+    }
+}
+
+struct TimingMetrics {
+    _attempts: ObservableCounter<u64>,
+    _wall: ObservableCounter<f64>,
+}
+
+impl TimingMetrics {
+    fn new<I: Iterator<Item = TimingSnapshot>>(
+        meter: &Meter,
+        attempts: &'static str,
+        wall: &'static str,
+        label: &'static str,
+        read: impl Fn() -> I + Copy + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            _attempts: meter
+                .u64_observable_counter(attempts)
+                .with_callback(move |observer| {
+                    for t in read().filter(|t| t.count > 0) {
+                        observer.observe(t.count, &[KeyValue::new(label, t.name)]);
+                    }
+                })
+                .build(),
+            _wall: meter
+                .f64_observable_counter(wall)
+                .with_unit("s")
+                .with_callback(move |observer| {
+                    for t in read().filter(|t| t.count > 0) {
+                        observer
+                            .observe(t.elapsed_us as f64 / 1e6, &[KeyValue::new(label, t.name)]);
+                    }
+                })
+                .build(),
+        }
     }
 }
 

@@ -98,8 +98,17 @@ impl WorkStages {
         }
     }
     pub(super) fn enter(&self) -> WorkStage<'_> {
+        #[cfg(feature = "resource-telemetry")]
+        let _timing =
+            crate::request_telemetry::wait(crate::request_telemetry::WaitKind::ResponsePermit);
         self.enter_cancellable()
             .expect("uncancelled response work stages")
+    }
+    fn enter_decode(&self) -> Result<WorkStage<'_>> {
+        #[cfg(feature = "resource-telemetry")]
+        let _timing =
+            crate::request_telemetry::wait(crate::request_telemetry::WaitKind::DecodePermit);
+        self.enter_cancellable()
     }
     pub(super) fn enter_cancellable(&self) -> Result<WorkStage<'_>> {
         let mut state = self.state.lock().unwrap();
@@ -183,7 +192,7 @@ fn read_administration<'a>(
         buffers.reserve(length * 3 + std::mem::size_of::<administration::Request>())?;
     let mut bytes = [0; administration::MAX_PAYLOAD];
     stream.read_exact(&mut bytes[..length])?;
-    let work = decode_work.enter_cancellable()?;
+    let work = decode_work.enter_decode()?;
     let request = administration::decode_request(&bytes[..length])?;
     reservation.release_raw(length);
     drop(work);
@@ -207,7 +216,7 @@ fn read_native<'a>(
         .context("allocating request buffer; request not dispatched")?;
     bytes.resize(length, 0);
     stream.read_exact(&mut bytes)?;
-    let work = decode_work.enter_cancellable()?;
+    let work = decode_work.enter_decode()?;
     let (request, reply_support) = reservation.decode(&bytes)?;
     drop(bytes);
     reservation.release_raw(length);

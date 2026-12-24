@@ -699,6 +699,8 @@ impl BoundSocket {
                     let mut service = None;
                     let result = (|| -> Result<Option<Payload>> {
                         let (request, reply_support, request_buffer) = incoming?;
+                        #[cfg(feature = "resource-telemetry")]
+                        let _timing = crate::request_telemetry::request(&request.operation);
                         supports_authority_failure = reply_support.authority_failure;
                         pending_response = Some(reader.admit(&responses)?);
                         service = endpoint.upgrade();

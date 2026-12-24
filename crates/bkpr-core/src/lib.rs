@@ -22,6 +22,8 @@ pub use managed_x11::run_managed_x11_supervisor;
 pub mod pane_telemetry;
 pub mod registry;
 #[cfg(feature = "resource-telemetry")]
+pub mod request_telemetry;
+#[cfg(feature = "resource-telemetry")]
 pub mod resource_telemetry;
 mod search;
 mod selection;

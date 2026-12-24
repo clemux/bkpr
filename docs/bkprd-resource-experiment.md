@@ -50,8 +50,14 @@ The resource identifies `bkprd` by `daemon_id`, `service.instance.id` and
   `bkprd.resource.collect` span for the collection itself. Pair the telemetry
   thread role and collection wall time with whole-daemon CPU and memory in
   equivalent opt-in and opt-out runs.
+- `bkpr.pane.pty.output` counts bytes read from PTYs before forwarding. The
+  collection span also includes the byte count since the previous sample and
+  up to 16 of the busiest pane, PTY reader and PTY writer threads on Linux.
+  Attributions require a matching thread birth and a continuous registration
+  across both samples. Each event includes a pane UUID, thread role and CPU
+  seconds. The span includes the count of eligible threads over the cap.
 
-Thread roles, scan paths and command classes are bounded labels. The feature
-exports no raw command names, PIDs, pane identifiers, message or terminal data.
-It measures the existing process scans and uses their existing scheduling and
-reaping behavior. A scan that never runs leaves its result gauges absent.
+Thread roles, scan paths and command classes are bounded metric labels. Pane
+UUIDs appear only on the capped collection span events. Exports contain byte
+counts and CPU times. Raw command names, PIDs, message payloads and terminal
+contents stay local. A scan that never runs leaves its result gauges absent.

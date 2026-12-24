@@ -89,9 +89,12 @@ impl Drop for Worker {
 impl Queue {
     /// Start a writer for an already-open output handle; fails if thread creation fails.
     pub fn start(
+        pane_id: &str,
         mut output: Box<dyn Write + Send>,
         changed: Box<dyn Fn() + Send + Sync>,
     ) -> Result<(Arc<Self>, Worker)> {
+        #[cfg(not(all(feature = "resource-telemetry", target_os = "linux")))]
+        let _ = pane_id;
         let queue = Arc::new(Self {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
@@ -106,9 +109,13 @@ impl Queue {
             changed,
         });
         let worker = queue.clone();
+        #[cfg(all(feature = "resource-telemetry", target_os = "linux"))]
+        let pane_id = pane_id.to_owned();
         let thread = thread::Builder::new()
             .name("bkpr-pty-writer".into())
             .spawn(move || {
+                #[cfg(all(feature = "resource-telemetry", target_os = "linux"))]
+                let _telemetry = crate::pane_telemetry::register_thread(&pane_id);
                 loop {
                     let packet = {
                         let mut state = worker.state.lock().unwrap();
@@ -301,6 +308,7 @@ mod tests {
         let (writes, written) = mpsc::channel();
         let (changed, changes) = mpsc::channel();
         let (queue, worker) = Queue::start(
+            "test-pane",
             Box::new(GatedOutput {
                 gate: Some(gate),
                 writes,
@@ -397,6 +405,7 @@ mod tests {
     fn receipt_completion_and_stop_notify_without_holding_writer_state() {
         let (changed, changes) = mpsc::channel();
         let (queue, worker) = Queue::start(
+            "test-pane",
             Box::new(std::io::sink()),
             Box::new(move || {
                 let _ = changed.send(());
@@ -436,6 +445,7 @@ mod tests {
     fn asynchronous_writer_fault_notifies_snapshot_consumers() {
         let (changed, changes) = mpsc::channel();
         let (queue, worker) = Queue::start(
+            "test-pane",
             Box::new(BrokenWriter),
             Box::new(move || {
                 let _ = changed.send(());

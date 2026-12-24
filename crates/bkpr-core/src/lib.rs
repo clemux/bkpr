@@ -18,6 +18,8 @@ mod harness_process;
 mod managed_x11;
 #[cfg(target_os = "linux")]
 pub use managed_x11::run_managed_x11_supervisor;
+#[cfg(feature = "resource-telemetry")]
+pub mod pane_telemetry;
 pub mod registry;
 #[cfg(feature = "resource-telemetry")]
 pub mod resource_telemetry;
@@ -579,6 +581,8 @@ impl Pane {
         thread::Builder::new()
             .name("bkpr-pane".into())
             .spawn(move || {
+                #[cfg(all(feature = "resource-telemetry", target_os = "linux"))]
+                let _telemetry = pane_telemetry::register_thread(&state.pane_id);
                 let mut termination_reply = None;
                 let result = run_pane(
                     spec,
@@ -1791,6 +1795,7 @@ fn run_pane(
     let changes = shared.changes.clone();
     let (writer_notify, writer_events) = crossbeam_channel::bounded(1);
     let (writer, writer_thread) = writer::Queue::start(
+        &shared.pane_id,
         master.take_writer()?,
         Box::new(move || {
             changes.notify();
@@ -1813,6 +1818,8 @@ fn run_pane(
     let reader_thread = thread::Builder::new()
         .name("bkpr-pty-reader".into())
         .spawn(move || {
+            #[cfg(all(feature = "resource-telemetry", target_os = "linux"))]
+            let _telemetry = pane_telemetry::register_thread(&reader_state.pane_id);
             let mut buffer = [0; 16384];
             while !reader_cancel.load(Ordering::Acquire) {
                 // A title queued before authority changes must not follow a new
@@ -1821,6 +1828,8 @@ fn run_pane(
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) => {
+                        #[cfg(feature = "resource-telemetry")]
+                        pane_telemetry::record_output_bytes(n);
                         if output_tx.send((epoch, buffer[..n].to_vec())).is_err() {
                             break;
                         }

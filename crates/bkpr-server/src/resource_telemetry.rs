@@ -1,7 +1,10 @@
 //! Optional OTLP export for the local daemon resource experiment.
 
 use anyhow::{Context, Result, ensure};
-use bkpr_core::resource_telemetry::{self, ScanSnapshot};
+use bkpr_core::{
+    pane_telemetry,
+    resource_telemetry::{self, ScanSnapshot},
+};
 use opentelemetry::{
     KeyValue,
     metrics::{Counter, Gauge, Meter, MeterProvider, ObservableGauge},
@@ -104,6 +107,8 @@ struct Telemetry {
     traces: SdkTracerProvider,
     scans: ScanMetrics,
     collection_wall: Gauge<f64>,
+    output_bytes: Counter<u64>,
+    previous_output_bytes: u64,
     previous_scans: [Option<ScanSnapshot>; 4],
     previous_timeouts: u64,
     #[cfg(target_os = "linux")]
@@ -173,6 +178,11 @@ impl Telemetry {
                 .f64_gauge("bkpr.telemetry.collect.duration")
                 .with_unit("s")
                 .build(),
+            output_bytes: meter
+                .u64_counter("bkpr.pane.pty.output")
+                .with_unit("By")
+                .build(),
+            previous_output_bytes: 0,
             previous_scans: [None; 4],
             previous_timeouts: 0,
             #[cfg(target_os = "linux")]
@@ -204,6 +214,11 @@ impl Telemetry {
             .barrier_timeouts
             .add(timeouts.saturating_sub(self.previous_timeouts), &[]);
         self.previous_timeouts = timeouts;
+        let output = pane_telemetry::output_bytes();
+        let bytes = output.saturating_sub(self.previous_output_bytes);
+        self.output_bytes.add(bytes, &[]);
+        self.previous_output_bytes = output;
+        span.set_attribute(KeyValue::new("bkpr.pane.pty.output_bytes", bytes as i64));
         #[cfg(target_os = "linux")]
         {
             let reaped = resource_telemetry::successful_adoptee_reaps();
@@ -443,6 +458,20 @@ impl UsageMetrics {
                 self.thread_cpu
                     .add(seconds, &[role.clone(), KeyValue::new("cpu.mode", mode)]);
             }
+        }
+        span.set_attribute(KeyValue::new(
+            "bkpr.pane.thread_cpu.omitted",
+            usage.omitted_pane_threads as i64,
+        ));
+        for thread in usage.busiest_pane_threads {
+            span.add_event(
+                "bkpr.pane.thread_cpu",
+                vec![
+                    KeyValue::new("bkpr.pane.id", thread.owner.pane_id().to_owned()),
+                    KeyValue::new("thread.role", thread.role),
+                    KeyValue::new("cpu.seconds", thread.seconds),
+                ],
+            );
         }
     }
 }

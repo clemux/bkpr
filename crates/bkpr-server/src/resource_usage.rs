@@ -1,6 +1,9 @@
 //! Linux observations of this daemon and its threads.
 
-use std::{collections::HashMap, fs, time::Instant};
+use bkpr_core::pane_telemetry::{self, PaneThread};
+use std::{cmp::Reverse, collections::HashMap, fs, sync::Arc, time::Instant};
+
+const REPORTED_PANE_THREADS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Stat {
@@ -42,6 +45,12 @@ pub(super) struct ThreadCpu {
     pub(super) threads_observed: u64,
 }
 
+pub(super) struct PaneThreadCpu {
+    pub(super) owner: Arc<PaneThread>,
+    pub(super) role: &'static str,
+    pub(super) seconds: f64,
+}
+
 pub(super) struct Usage {
     pub(super) user_seconds: f64,
     pub(super) system_seconds: f64,
@@ -51,12 +60,15 @@ pub(super) struct Usage {
     pub(super) sample_interval_seconds: Option<f64>,
     pub(super) thread_cpu: HashMap<&'static str, ThreadCpu>,
     pub(super) thread_cpu_complete: bool,
+    pub(super) busiest_pane_threads: Vec<PaneThreadCpu>,
+    pub(super) omitted_pane_threads: usize,
 }
 
 pub(super) struct Sampler {
     ticks_per_second: f64,
     page_size: u64,
     previous: HashMap<u32, Stat>,
+    previous_panes: HashMap<u32, Arc<PaneThread>>,
     previous_at: Option<Instant>,
 }
 
@@ -69,6 +81,7 @@ impl Sampler {
             ticks_per_second: ticks as f64,
             page_size: page_size as u64,
             previous: HashMap::new(),
+            previous_panes: HashMap::new(),
             previous_at: None,
         })
     }
@@ -89,6 +102,8 @@ impl Sampler {
         let mut current = HashMap::new();
         let mut thread_cpu = HashMap::<_, ThreadCpu>::new();
         let mut thread_cpu_complete = false;
+        let mut panes = pane_telemetry::threads();
+        let mut active_panes = Vec::new();
         if let Ok(entries) = fs::read_dir("/proc/self/task") {
             thread_cpu_complete = true;
             for entry in entries.take(4097) {
@@ -111,16 +126,46 @@ impl Sampler {
                     .get(&tid)
                     .filter(|p| p.birth == observed.birth)
                 {
+                    let user = observed.user.saturating_sub(previous.user);
+                    let system = observed.system.saturating_sub(previous.system);
                     let cpu = thread_cpu.entry(name).or_default();
-                    cpu.user_seconds +=
-                        observed.user.saturating_sub(previous.user) as f64 / self.ticks_per_second;
-                    cpu.system_seconds += observed.system.saturating_sub(previous.system) as f64
-                        / self.ticks_per_second;
+                    cpu.user_seconds += user as f64 / self.ticks_per_second;
+                    cpu.system_seconds += system as f64 / self.ticks_per_second;
                     cpu.threads_observed += 1;
+                    let total = user.saturating_add(system);
+                    if total > 0 && panes.contains_key(&tid) {
+                        active_panes.push((tid, name, total));
+                    }
                 }
             }
         }
+        let live_panes = pane_telemetry::threads();
+        panes.retain(|tid, pane| {
+            current.contains_key(tid)
+                && live_panes
+                    .get(tid)
+                    .is_some_and(|live| Arc::ptr_eq(pane, live))
+        });
+        active_panes.retain(|(tid, _, _)| {
+            panes.get(tid).is_some_and(|pane| {
+                self.previous_panes
+                    .get(tid)
+                    .is_some_and(|previous| Arc::ptr_eq(pane, previous))
+            })
+        });
+        active_panes.sort_unstable_by_key(|&(tid, _, ticks)| (Reverse(ticks), tid));
+        let omitted_pane_threads = active_panes.len().saturating_sub(REPORTED_PANE_THREADS);
+        let busiest_pane_threads = active_panes
+            .into_iter()
+            .take(REPORTED_PANE_THREADS)
+            .map(|(tid, role, ticks)| PaneThreadCpu {
+                owner: panes[&tid].clone(),
+                role,
+                seconds: ticks as f64 / self.ticks_per_second,
+            })
+            .collect();
         self.previous = current;
+        self.previous_panes = panes;
         let interval = self
             .previous_at
             .replace(now)
@@ -134,6 +179,8 @@ impl Sampler {
             sample_interval_seconds: interval,
             thread_cpu,
             thread_cpu_complete,
+            busiest_pane_threads,
+            omitted_pane_threads,
         })
     }
 }

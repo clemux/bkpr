@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{ChangeSummary, RepositoryInfo};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io::{Read, Write},
     os::{
@@ -30,7 +30,26 @@ pub(super) struct Identity {
 }
 pub(super) struct WatchPlan {
     pub directories: BTreeSet<PathBuf>,
-    pub external_files: BTreeSet<PathBuf>,
+    pub external_files: BTreeMap<PathBuf, WatchedFile>,
+}
+
+/// Why an exact file is part of Git's external watch coverage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WatchedFile {
+    Configuration,
+    IgnoreRules,
+}
+
+fn watch_configuration(files: &mut BTreeMap<PathBuf, WatchedFile>, path: PathBuf) {
+    if files.get(&path) == Some(&WatchedFile::Configuration) {
+        return;
+    }
+    if let Ok(resolved) = path.canonicalize()
+        && resolved != path
+    {
+        files.insert(resolved, WatchedFile::Configuration);
+    }
+    files.insert(path, WatchedFile::Configuration);
 }
 
 pub(super) struct Git<'a> {
@@ -492,7 +511,7 @@ impl<'a> Git<'a> {
     }
     pub fn watches(&self, identity: Option<&Identity>) -> Result<WatchPlan> {
         let mut directories = BTreeSet::new();
-        let mut external_files = BTreeSet::new();
+        let mut external_files = BTreeMap::new();
         // Ancestor topology watches detect git init, removal and a nested repository.
         directories.extend(self.cwd.ancestors().map(Path::to_path_buf));
         // Partial git init must remain observable after .git itself was created.
@@ -636,7 +655,7 @@ impl<'a> Git<'a> {
                 }
             }
         }
-        external_files.insert(excludes);
+        external_files.insert(excludes, WatchedFile::IgnoreRules);
         // Configuration includes and global ignore files can live outside this
         // repository. Exact file matching avoids waking Git for unrelated home,
         // /etc or XDG directory writes; parent watches survive atomic replacement.
@@ -647,11 +666,14 @@ impl<'a> Git<'a> {
             origins.next().context("missing Git configuration key")?;
             if let Some(path) = origin.strip_prefix(b"file:") {
                 let path = PathBuf::from(OsString::from_vec(path.to_vec()));
-                external_files.insert(if path.is_absolute() {
-                    path
-                } else {
-                    self.cwd.join(path)
-                });
+                watch_configuration(
+                    &mut external_files,
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        self.cwd.join(path)
+                    },
+                );
                 ensure!(
                     directories.len() + external_files.len() <= MAX_DIRECTORIES,
                     "project watch plan budget exceeded ({MAX_DIRECTORIES})"
@@ -659,15 +681,15 @@ impl<'a> Git<'a> {
             }
         }
         if let Some(home) = std::env::var_os("HOME") {
-            external_files.insert(PathBuf::from(home).join(".gitconfig"));
+            watch_configuration(&mut external_files, PathBuf::from(home).join(".gitconfig"));
         }
         if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         {
-            external_files.insert(config.join("git/config"));
+            watch_configuration(&mut external_files, config.join("git/config"));
         }
-        for file in &external_files {
+        for file in external_files.keys() {
             self.check()?;
             if let Some(parent) = file.ancestors().skip(1).find(|path| path.is_dir()) {
                 directories.insert(parent.to_path_buf());

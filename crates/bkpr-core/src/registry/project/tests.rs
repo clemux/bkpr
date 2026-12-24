@@ -513,6 +513,54 @@ fn ordinary_git_publication_preserves_ci_and_does_not_oscillate_revisions() {
 }
 
 #[test]
+fn ci_invalidates_for_actual_gitconfigs_and_skips_a_placeholder() {
+    let mut fixture = Publication::new();
+    let cwd = fixture.repository("ci-config-project");
+    fixture.git(&cwd, &["commit", "--allow-empty", "-m", "initial"]);
+    fixture.pane("ci-pane", &cwd);
+    fixture.ingest();
+    fixture.coverage();
+    let registry = fixture.registry.clone();
+    let epoch = || registry.inner.ci_inputs.lock().unwrap().get(&cwd).copied();
+    let placeholder = cwd.join(".gitconfig");
+    let created = EventKind::Create(notify::event::CreateKind::File);
+    let removed = EventKind::Remove(notify::event::RemoveKind::File);
+    let modified = EventKind::Modify(notify::event::ModifyKind::Any);
+
+    let initial = epoch();
+    fs::write(&placeholder, b"").unwrap();
+    fixture.event(created, std::slice::from_ref(&placeholder));
+    fs::remove_file(&placeholder).unwrap();
+    fixture.event(removed, std::slice::from_ref(&placeholder));
+    assert_eq!(epoch(), initial);
+
+    fixture.git(
+        &cwd,
+        &["config", "--local", "include.path", "../.gitconfig"],
+    );
+    fixture.event(modified, &[cwd.join(".git/config")]);
+    fixture.refresh_dirty();
+    fixture.coverage();
+    let before_include = epoch();
+    fs::write(&placeholder, "[bkpr]\n\tfixture = first\n").unwrap();
+    fixture.event(created, std::slice::from_ref(&placeholder));
+    assert_eq!(epoch(), before_include);
+    let key = fixture.worker.bindings[&cwd].clone();
+    fixture.worker.refresh(&key);
+    assert_ne!(epoch(), before_include);
+
+    let included = epoch();
+    fs::write(&placeholder, "[bkpr]\n\tfixture = second\n").unwrap();
+    fixture.event(modified, &[placeholder]);
+    assert_ne!(epoch(), included);
+
+    let before_global = epoch();
+    let global = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gitconfig");
+    fixture.event(modified, &[global]);
+    assert_ne!(epoch(), before_global);
+}
+
+#[test]
 fn metadata_events_advance_ci_inputs_even_when_repository_facts_do_not_change() {
     let mut fixture = Publication::new();
     let cwd = fixture.repository("source-project");

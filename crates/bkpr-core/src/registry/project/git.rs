@@ -1,6 +1,6 @@
 //! Local Git ingestion adapted from main 9ad93bd, project.rs (base selection and
-//! NUL numstat parsing) and project_watch.rs (bounded child termination). No helper,
-//! Zellij delivery, forge calls, external diff or textconv participates here.
+//! NUL numstat parsing) and project_watch.rs (bounded child termination).
+//! Ingestion uses local Git with external diff and textconv disabled.
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{ChangeSummary, RepositoryInfo};
 use std::{
@@ -12,7 +12,7 @@ use std::{
         unix::{ffi::OsStringExt, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -803,32 +803,23 @@ fn run_input(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<Output> {
-    command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
     #[cfg(target_os = "linux")]
-    unsafe {
-        let parent = libc::getpid();
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != parent {
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
-    }
-    let mut child = command
-        .spawn()
-        .context("starting local Git metadata command")?;
+    let (mut child, control) = if input.is_none()
+        && let Some((child, control)) =
+            crate::git_child::start(command).context("starting local Git metadata command")?
+    {
+        (child, Some(control))
+    } else {
+        (start_git(command, input.is_some())?, None)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut child = start_git(command, input.is_some())?;
     let result = (|| {
+        #[cfg(target_os = "linux")]
+        if let Some(control) = control {
+            crate::git_child::confirm_exec(control, deadline)
+                .context("starting local Git metadata command")?;
+        }
         let mut stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
         let mut stdin = child.stdin.take();
@@ -944,6 +935,34 @@ fn run_input(
     }
     let _ = child.wait();
     result
+}
+
+fn start_git(command: &mut Command, has_input: bool) -> Result<Child> {
+    command
+        .stdin(if has_input {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let parent = libc::getpid();
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    command
+        .spawn()
+        .context("starting local Git metadata command")
 }
 
 #[cfg(test)]

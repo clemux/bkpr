@@ -34,7 +34,10 @@ The resource identifies `bkprd` by `daemon_id`, `service.instance.id` and
 - `bkpr.process.scan.*` for ownership-scoped, ownership-fallback, lifecycle-full
   and discovery-scoped scans. Sum of scan wall time and attempts give mean scan
   cost over any chosen interval. The longest scan since start is exported as
-  `wall_max`. The latest successful scan's result has its entry count and
+  `wall_max`. The longest since the previous metric collection is
+  `wall_interval_max`. `cpu` sums scanning-thread CPU seconds, and
+  `cpu_samples` counts scans with a CPU measurement. The latest successful
+  scan's result has its entry count and
   zombie stat reads. A repeated kernel stat read can count the same PID twice.
   Daemon-child zombie reads are grouped into git, bwrap and other. A daemon
   parent PID does not establish whether a child was ever tracked by a pane.

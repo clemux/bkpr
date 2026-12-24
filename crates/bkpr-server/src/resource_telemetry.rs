@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use bkpr_core::resource_telemetry::{self, ScanSnapshot};
 use opentelemetry::{
     KeyValue,
-    metrics::{Counter, Gauge, Meter, MeterProvider},
+    metrics::{Counter, Gauge, Meter, MeterProvider, ObservableGauge},
     trace::{Span, Tracer, TracerProvider},
 };
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
@@ -218,6 +218,9 @@ struct ScanMetrics {
     limit_hits: Counter<u64>,
     wall: Counter<f64>,
     max: Gauge<f64>,
+    _window_max: ObservableGauge<f64>,
+    cpu: Counter<f64>,
+    cpu_samples: Counter<u64>,
     entries: Gauge<u64>,
     zombie_reads: Gauge<u64>,
     daemon_child_zombie_reads: Gauge<u64>,
@@ -239,6 +242,22 @@ impl ScanMetrics {
                 .f64_gauge("bkpr.process.scan.wall_max")
                 .with_unit("s")
                 .build(),
+            _window_max: meter
+                .f64_observable_gauge("bkpr.process.scan.wall_interval_max")
+                .with_unit("s")
+                .with_callback(|observer| {
+                    for (kind, max) in resource_telemetry::take_scan_window_maxima_us() {
+                        if let Some(max) = max {
+                            observer.observe(max as f64 / 1e6, &[KeyValue::new("scan.kind", kind)]);
+                        }
+                    }
+                })
+                .build(),
+            cpu: meter
+                .f64_counter("bkpr.process.scan.cpu")
+                .with_unit("s")
+                .build(),
+            cpu_samples: meter.u64_counter("bkpr.process.scan.cpu_samples").build(),
             entries: meter.u64_gauge("bkpr.process.scan.entries").build(),
             zombie_reads: meter
                 .u64_gauge("bkpr.process.scan.zombie_stat_reads")
@@ -270,6 +289,16 @@ impl ScanMetrics {
             .total_us
             .saturating_sub(before.map_or(0, |v| v.total_us));
         self.wall.add(wall_us as f64 / 1e6, &kind);
+        let cpu_samples = now
+            .cpu_samples
+            .saturating_sub(before.map_or(0, |v| v.cpu_samples));
+        let cpu_us = now
+            .cpu_total_us
+            .saturating_sub(before.map_or(0, |v| v.cpu_total_us));
+        if cpu_samples > 0 || cpu_us > 0 {
+            self.cpu.add(cpu_us as f64 / 1e6, &kind);
+            self.cpu_samples.add(cpu_samples, &kind);
+        }
         if attempts > 0 {
             self.max.record(now.max_us as f64 / 1e6, &kind);
         }

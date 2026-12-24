@@ -847,9 +847,10 @@ fn run_input(
     cancel: &AtomicBool,
 ) -> Result<Output> {
     #[cfg(target_os = "linux")]
+    // A launch error means the helper never started. Once it has started,
+    // report its observed outcome without retrying Git.
     let (mut child, control) = if input.is_none()
-        && let Some((child, control)) =
-            crate::git_child::start(command).context("starting local Git metadata command")?
+        && let Ok(Some((child, control))) = crate::git_child::start(command)
     {
         (child, Some(control))
     } else {

@@ -9,20 +9,17 @@ use std::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
     },
-    path::PathBuf,
     process::{self, Child, Command, Stdio},
-    sync::OnceLock,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::Instant,
 };
 
 const MODE: &str = "--internal-git-exec";
-static HELPER: OnceLock<PathBuf> = OnceLock::new();
+static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Register the actual daemon executable as the restart-independent Git helper.
+/// Enable re-execution of the daemon's running image for no-input Git commands.
 pub fn configure() {
-    if let Ok(path) = env::current_exe() {
-        let _ = HELPER.set(path);
-    }
+    ENABLED.store(true, Relaxed);
 }
 
 /// Enter the internal Git helper if requested, before starting daemon services.
@@ -73,11 +70,13 @@ fn exec(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
 }
 
 pub(crate) fn start(command: &Command) -> io::Result<Option<(Child, UnixStream)>> {
-    let Some(helper) = HELPER.get().filter(|_| command.get_program() == "git") else {
+    if !ENABLED.load(Relaxed) || command.get_program() != "git" {
         return Ok(None);
-    };
+    }
     let (parent, child) = UnixStream::pair()?;
-    let mut launcher = Command::new(helper);
+    // The executing image can survive deletion or replacement of its path.
+    // The new child still refers to that image when it begins this exec.
+    let mut launcher = Command::new("/proc/self/exe");
     launcher
         .arg(MODE)
         .arg(process::id().to_string())

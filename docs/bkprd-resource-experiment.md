@@ -93,8 +93,10 @@ state changes without the URL. Every five seconds the worker samples:
   `git config`, `git remote` or another Git operation), CI provider batches
   (`gh graphql`) and PTY launches. The metric contains no arguments or user
   command names. Successful starts equal attempts minus failures. Wall time
-  ends when the start call returns. The `metadata_with_stdin` trigger isolates
-  project Git calls that read request data.
+  ends when the start call returns. On Linux the no-input Git count follows
+  the launch of the helper process that execs Git. A helper launch failure and
+  its direct Git fallback are separate attempts. The `metadata_with_stdin`
+  trigger isolates project Git calls that read request data.
 - `bkpr.ci.discovery.attempts` counts actual CI source discovery calls, and
   `equivalent` counts those returning the same source as before. Each group
   records the last known cause of the metadata generation change, when there

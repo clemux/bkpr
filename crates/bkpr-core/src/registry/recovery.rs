@@ -102,7 +102,7 @@ pub(super) fn pending_title(state: &State, id: &str) -> Option<String> {
     let pane = state.live.get(id)?;
     let published = pane.shared.published.lock().unwrap();
     let title = published.recovery_title.observed.as_ref()?;
-    (!same_display_title(descriptor.kind, state.record.recovery_titles.get(id), title))
+    (!same_recovery_title(descriptor.kind, state.record.recovery_titles.get(id), title))
         .then(|| title.clone())
 }
 
@@ -112,8 +112,19 @@ pub(super) fn save_title(state: &State, next: &mut Record, id: &str) {
     }
 }
 
-fn same_display_title(kind: HarnessKind, previous: Option<&String>, title: &str) -> bool {
+fn same_recovery_title(kind: HarnessKind, previous: Option<&String>, title: &str) -> bool {
     previous.is_some_and(|old| kind.display_title(old) == kind.display_title(title))
+}
+
+fn recovery_title_label(kind: HarnessKind, title: &str) -> &str {
+    if kind == HarnessKind::Codex
+        && let Some(label) = title
+            .strip_prefix(|character: char| ('\u{2800}'..='\u{28ff}').contains(&character))
+            .and_then(|title| title.strip_prefix(' '))
+    {
+        return label;
+    }
+    title
 }
 
 fn capture_title(
@@ -162,6 +173,7 @@ fn capture_title(
     let Some(binding) = &managed.conversation else {
         return;
     };
+    let title = recovery_title_label(harness.kind, title);
     if descriptor.kind != harness.kind
         || descriptor.conversation_id != binding.id
         || harness.kind.display_title(title).trim().is_empty()
@@ -206,7 +218,7 @@ fn capture_title(
         .observed
         .as_ref()
         .or_else(|| state.record.recovery_titles.get(id));
-    if !same_display_title(harness.kind, previous, title) {
+    if !same_recovery_title(harness.kind, previous, title) {
         capture.observed = Some(title.to_owned());
     }
 }
@@ -240,7 +252,7 @@ fn candidate_title(state: &State, pane: &PaneInfo, kind: HarnessKind) -> String 
         .record
         .recovery_titles
         .get(&pane.id)
-        .cloned()
+        .map(|title| recovery_title_label(kind, title).to_owned())
         .unwrap_or_else(|| kind.display_name().to_owned())
 }
 fn bound(captures: &crate::harness::Captures, descriptor: &HarnessRecovery) -> bool {

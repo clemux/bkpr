@@ -237,6 +237,141 @@ fn configured_external_ignore_changes_rebuild_live_untracked_watch_coverage() {
 }
 
 #[test]
+fn native_watch_follows_a_symlinked_global_ignore_file() {
+    let fixture = Fixture::new();
+    fixture.git(&["init", "-b", "main"]);
+    // Keep the resolved target after the symlink lexically: notify may
+    // collapse the two watches onto the resolved directory.
+    let target = fixture._state.path().join("z-git-config-target");
+    fs::create_dir_all(&target).unwrap();
+    let linked = fixture._state.path().join("home/.config");
+    fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(&target, linked.join("git")).unwrap();
+    let excludes = linked.join("git/ignore");
+    fs::write(&excludes, b"ignored/\n").unwrap();
+    let config = linked.join("git/config");
+    fs::write(
+        &config,
+        format!("[core]\n\texcludesFile = {}\n", excludes.display()),
+    )
+    .unwrap();
+    fs::create_dir(fixture.repo.path().join("ignored")).unwrap();
+    fs::write(fixture.repo.path().join("ignored/one"), "one\n").unwrap();
+    fixture.git(&[
+        "config",
+        "--local",
+        "include.path",
+        config.to_str().unwrap(),
+    ]);
+    fixture.wait(|project| {
+        project.state == ProjectState::Ready
+            && project
+                .repository
+                .as_ref()
+                .is_some_and(|repository| repository.untracked_files == 0)
+    });
+
+    fs::write(target.join("ignore"), b"").unwrap();
+    fixture.wait(|project| {
+        project.state == ProjectState::Ready
+            && project
+                .repository
+                .as_ref()
+                .is_some_and(|repository| repository.untracked_files == 1)
+    });
+}
+
+#[test]
+fn native_watch_retargets_an_external_ignore_parent_symlink() {
+    let fixture = Fixture::new();
+    fixture.git(&["init", "-b", "main"]);
+    let targets = fixture._state.path().join("ignore-targets");
+    let first = targets.join("first");
+    let second = targets.join("second");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::write(first.join("ignore"), b"ignored/\n").unwrap();
+    fs::write(second.join("ignore"), b"").unwrap();
+    let link = fixture._state.path().join("config-link");
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    fs::create_dir(fixture.repo.path().join("ignored")).unwrap();
+    fs::write(fixture.repo.path().join("ignored/one"), "one\n").unwrap();
+    let excludes = link.join("ignore");
+    let config = fixture._state.path().join("include");
+    fs::write(
+        &config,
+        format!("[core]\n\texcludesFile = {}\n", excludes.display()),
+    )
+    .unwrap();
+    fixture.git(&[
+        "config",
+        "--local",
+        "include.path",
+        config.to_str().unwrap(),
+    ]);
+    fixture.git(&["symbolic-ref", "HEAD", "refs/heads/armed"]);
+    fixture.wait(|project| {
+        project.state == ProjectState::Ready
+            && project.repository.as_ref().is_some_and(|repository| {
+                repository.branch.as_deref() == Some("armed") && repository.untracked_files == 0
+            })
+    });
+
+    let replacement = fixture._state.path().join("replacement-link");
+    std::os::unix::fs::symlink(&second, &replacement).unwrap();
+    fs::rename(&replacement, &link).unwrap();
+    fixture.wait(|project| {
+        project.state == ProjectState::Ready
+            && project
+                .repository
+                .as_ref()
+                .is_some_and(|repository| repository.untracked_files == 1)
+    });
+    fs::write(second.join("ignore"), b"ignored/\n").unwrap();
+    fixture.wait(|project| {
+        project.state == ProjectState::Ready
+            && project
+                .repository
+                .as_ref()
+                .is_some_and(|repository| repository.untracked_files == 0)
+    });
+}
+
+#[test]
+fn native_watch_follows_a_relative_gitconfig_include_outside_git_dir() {
+    let fixture = Fixture::new();
+    fixture.git(&["init", "-b", "main"]);
+    let excludes = fixture._state.path().join("relative-include-ignore");
+    fs::write(&excludes, b"ignored/\n").unwrap();
+    fs::create_dir(fixture.repo.path().join("ignored")).unwrap();
+    fs::write(fixture.repo.path().join("ignored/one"), "one\n").unwrap();
+    let included = fixture.repo.path().join(".gitconfig");
+    fs::write(
+        &included,
+        format!("[core]\n\texcludesFile = {}\n", excludes.display()),
+    )
+    .unwrap();
+    fixture.git(&["config", "--local", "include.path", "../.gitconfig"]);
+    fixture.git(&["add", "-f", ".gitconfig"]);
+    fixture.wait(|project| {
+        project.state == ProjectState::Ready
+            && project
+                .repository
+                .as_ref()
+                .is_some_and(|repository| repository.untracked_files == 0)
+    });
+
+    fs::write(&included, b"[core]\n").unwrap();
+    fixture.wait(|project| {
+        project.state == ProjectState::Ready
+            && project
+                .repository
+                .as_ref()
+                .is_some_and(|repository| repository.untracked_files == 1)
+    });
+}
+
+#[test]
 fn dropping_a_public_registry_clone_preserves_the_live_project_service() {
     let fixture = Fixture::new();
     fixture.wait(|project| project.state == ProjectState::NotRepository);
@@ -510,6 +645,54 @@ fn ordinary_git_publication_preserves_ci_and_does_not_oscillate_revisions() {
     changed.ci = None;
     merge_ci(&mut changed, &current);
     assert!(changed.ci.is_none());
+}
+
+#[test]
+fn ci_invalidates_for_actual_gitconfigs_and_skips_a_placeholder() {
+    let mut fixture = Publication::new();
+    let cwd = fixture.repository("ci-config-project");
+    fixture.git(&cwd, &["commit", "--allow-empty", "-m", "initial"]);
+    fixture.pane("ci-pane", &cwd);
+    fixture.ingest();
+    fixture.coverage();
+    let registry = fixture.registry.clone();
+    let epoch = || registry.inner.ci_inputs.lock().unwrap().get(&cwd).copied();
+    let placeholder = cwd.join(".gitconfig");
+    let created = EventKind::Create(notify::event::CreateKind::File);
+    let removed = EventKind::Remove(notify::event::RemoveKind::File);
+    let modified = EventKind::Modify(notify::event::ModifyKind::Any);
+
+    let initial = epoch();
+    fs::write(&placeholder, b"").unwrap();
+    fixture.event(created, std::slice::from_ref(&placeholder));
+    fs::remove_file(&placeholder).unwrap();
+    fixture.event(removed, std::slice::from_ref(&placeholder));
+    assert_eq!(epoch(), initial);
+
+    fixture.git(
+        &cwd,
+        &["config", "--local", "include.path", "../.gitconfig"],
+    );
+    fixture.event(modified, &[cwd.join(".git/config")]);
+    fixture.refresh_dirty();
+    fixture.coverage();
+    let before_include = epoch();
+    fs::write(&placeholder, "[bkpr]\n\tfixture = first\n").unwrap();
+    fixture.event(created, std::slice::from_ref(&placeholder));
+    assert_eq!(epoch(), before_include);
+    let key = fixture.worker.bindings[&cwd].clone();
+    fixture.worker.refresh(&key);
+    assert_ne!(epoch(), before_include);
+
+    let included = epoch();
+    fs::write(&placeholder, "[bkpr]\n\tfixture = second\n").unwrap();
+    fixture.event(modified, &[placeholder]);
+    assert_ne!(epoch(), included);
+
+    let before_global = epoch();
+    let global = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gitconfig");
+    fixture.event(modified, &[global]);
+    assert_ne!(epoch(), before_global);
 }
 
 #[test]

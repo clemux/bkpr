@@ -142,8 +142,7 @@ pub(crate) fn finish(save: Save, cause: SaveCause, saved_bytes: Option<u64>) {
         .cpu_started
         .and_then(|before| resource_telemetry::thread_cpu_us()?.checked_sub(before))
     {
-        save.measurements.saves.0[cause as usize]
-            .record_cpu(save.thread_role, cpu_elapsed);
+        save.measurements.saves.0[cause as usize].record_cpu(save.thread_role, cpu_elapsed);
     }
     save.measurements.saves.0[cause as usize].record(elapsed, saved_bytes);
 }

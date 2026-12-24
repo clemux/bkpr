@@ -55,7 +55,7 @@ struct Entry {
     identity_known: bool,
     snapshot: ProjectSnapshot,
     directories: BTreeSet<PathBuf>,
-    external_files: BTreeSet<PathBuf>,
+    external_files: BTreeMap<PathBuf, git::WatchedFile>,
     rebuild: bool,
     metadata_dirty: bool,
     coverage_error: Option<String>,
@@ -72,7 +72,7 @@ impl Entry {
             identity_known,
             directories: BTreeSet::new(),
             rebuild: true,
-            external_files: BTreeSet::new(),
+            external_files: BTreeMap::new(),
             metadata_dirty: true,
             coverage_error: None,
             generation: 0,
@@ -383,11 +383,20 @@ impl Worker {
             }
         }
         let mut watches_changed = false;
+        let mut new_gitconfig = false;
         if let Some(watches) = watches {
             match watches {
                 Ok(plan) => {
                     watches_changed = plan.directories != entry.directories
                         || !plan.directories.is_subset(&self.installed);
+                    // A previously absent include can acquire its first
+                    // confirmed origin when Git refreshes the watch plan.
+                    new_gitconfig = !entry.external_files.is_empty()
+                        && plan.external_files.iter().any(|(path, kind)| {
+                            *kind == git::WatchedFile::Configuration
+                                && path.file_name().is_some_and(|name| name == ".gitconfig")
+                                && entry.external_files.get(path) != Some(kind)
+                        });
                     entry.directories = plan.directories;
                     entry.external_files = plan.external_files;
                 }
@@ -408,6 +417,15 @@ impl Worker {
             snapshot.error = Some(error.clone());
         }
         entry.snapshot = snapshot;
+        if new_gitconfig {
+            self.invalidate_ci(
+                self.bindings
+                    .iter()
+                    .filter(|(_, location)| location.as_path() == key)
+                    .map(|(cwd, _)| (cwd.clone(), crate::ci_telemetry::Cause::WatchedMetadata))
+                    .collect(),
+            );
+        }
         // A directory can become a nested repo, or git init can create a new root.
         // Re-key aliases before publication; sibling panes still share one entry.
         if identity_known
@@ -518,7 +536,7 @@ impl Worker {
                                 metadata_change(entry, path)
                                     || entry
                                         .external_files
-                                        .iter()
+                                        .keys()
                                         .any(|file| file.starts_with(path))
                             });
                         entry.invalidate(true);
@@ -609,16 +627,11 @@ impl Worker {
                             let entry = self.cache.get(key)?;
                             let cause = if self.rebind.contains(cwd) {
                                 crate::ci_telemetry::Cause::RepositoryRebind
-                            } else if event.paths.iter().any(|path| {
-                                relevant(entry, path)
-                                    && (metadata_change(entry, path)
-                                        || path.file_name().is_some_and(|name| {
-                                            matches!(
-                                                name.to_str(),
-                                                Some("config" | ".gitconfig" | "config.worktree")
-                                            )
-                                        }))
-                            }) {
+                            } else if event
+                                .paths
+                                .iter()
+                                .any(|path| ci_metadata_change(entry, path))
+                            {
                                 crate::ci_telemetry::Cause::WatchedMetadata
                             } else {
                                 return None;
@@ -639,7 +652,7 @@ impl Worker {
                             let rules = is_ignore(path)
                                 || entry
                                     .external_files
-                                    .iter()
+                                    .keys()
                                     .any(|file| file == path || file.starts_with(path));
                             rebuild |= rules
                                 || entry
@@ -856,8 +869,22 @@ fn relevant(entry: &Entry, path: &Path) -> bool {
     parent_watched
         && entry
             .external_files
-            .iter()
+            .keys()
             .any(|file| file == path || file.starts_with(path))
+}
+
+fn ci_metadata_change(entry: &Entry, path: &Path) -> bool {
+    if !relevant(entry, path) {
+        return false;
+    }
+    if entry.external_files.get(path) == Some(&git::WatchedFile::Configuration) {
+        return true;
+    }
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(".gitconfig") => false,
+        Some("config" | "config.worktree") => true,
+        _ => metadata_change(entry, path),
+    }
 }
 
 // Only a marker on this CWD's ancestry can change its repository association.

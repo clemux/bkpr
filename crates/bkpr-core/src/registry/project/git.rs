@@ -1,10 +1,10 @@
 //! Local Git ingestion adapted from main 9ad93bd, project.rs (base selection and
-//! NUL numstat parsing) and project_watch.rs (bounded child termination). No helper,
-//! Zellij delivery, forge calls, external diff or textconv participates here.
+//! NUL numstat parsing) and project_watch.rs (bounded child termination).
+//! Ingestion uses local Git with external diff and textconv disabled.
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{ChangeSummary, RepositoryInfo};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io::{Read, Write},
     os::{
@@ -12,7 +12,7 @@ use std::{
         unix::{ffi::OsStringExt, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -30,7 +30,42 @@ pub(super) struct Identity {
 }
 pub(super) struct WatchPlan {
     pub directories: BTreeSet<PathBuf>,
-    pub external_files: BTreeSet<PathBuf>,
+    pub external_files: BTreeMap<PathBuf, WatchedFile>,
+}
+
+/// Why an exact file is part of Git's external watch coverage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WatchedFile {
+    Configuration,
+    IgnoreRules,
+}
+
+fn watch_file(files: &mut BTreeMap<PathBuf, WatchedFile>, path: PathBuf, kind: WatchedFile) {
+    // Watch the entry itself for replacement and its resolved target for edits
+    // through another directory. Canonical parents avoid duplicate native watches.
+    let location = path
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| {
+            let relative = path.strip_prefix(ancestor).ok()?;
+            let parent = ancestor.canonicalize().ok()?;
+            parent.is_dir().then(|| parent.join(relative))
+        })
+        .unwrap_or_else(|| path.clone());
+    let resolved = path.canonicalize().ok();
+    for path in std::iter::once(path)
+        .chain(std::iter::once(location))
+        .chain(resolved)
+    {
+        files
+            .entry(path)
+            .and_modify(|previous| {
+                if kind == WatchedFile::Configuration {
+                    *previous = kind;
+                }
+            })
+            .or_insert(kind);
+    }
 }
 
 pub(super) struct Git<'a> {
@@ -494,7 +529,7 @@ impl<'a> Git<'a> {
     }
     pub fn watches(&self, identity: Option<&Identity>) -> Result<WatchPlan> {
         let mut directories = BTreeSet::new();
-        let mut external_files = BTreeSet::new();
+        let mut external_files = BTreeMap::new();
         // Ancestor topology watches detect git init, removal and a nested repository.
         directories.extend(self.cwd.ancestors().map(Path::to_path_buf));
         // Partial git init must remain observable after .git itself was created.
@@ -638,22 +673,29 @@ impl<'a> Git<'a> {
                 }
             }
         }
-        external_files.insert(excludes);
+        watch_file(&mut external_files, excludes, WatchedFile::IgnoreRules);
         // Configuration includes and global ignore files can live outside this
         // repository. Exact file matching avoids waking Git for unrelated home,
         // /etc or XDG directory writes; parent watches survive atomic replacement.
         let origins =
             self.required(&["config", "--show-origin", "--name-only", "--null", "--list"])?;
         let mut origins = paths(&origins)?;
+        let mut seen_origins = BTreeSet::new();
         while let Some(origin) = origins.next() {
             origins.next().context("missing Git configuration key")?;
-            if let Some(path) = origin.strip_prefix(b"file:") {
+            if let Some(path) = origin.strip_prefix(b"file:")
+                && seen_origins.insert(path)
+            {
                 let path = PathBuf::from(OsString::from_vec(path.to_vec()));
-                external_files.insert(if path.is_absolute() {
-                    path
-                } else {
-                    self.cwd.join(path)
-                });
+                watch_file(
+                    &mut external_files,
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        self.cwd.join(path)
+                    },
+                    WatchedFile::Configuration,
+                );
                 ensure!(
                     directories.len() + external_files.len() <= MAX_DIRECTORIES,
                     "project watch plan budget exceeded ({MAX_DIRECTORIES})"
@@ -661,18 +703,29 @@ impl<'a> Git<'a> {
             }
         }
         if let Some(home) = std::env::var_os("HOME") {
-            external_files.insert(PathBuf::from(home).join(".gitconfig"));
+            watch_file(
+                &mut external_files,
+                PathBuf::from(home).join(".gitconfig"),
+                WatchedFile::Configuration,
+            );
         }
         if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         {
-            external_files.insert(config.join("git/config"));
+            watch_file(
+                &mut external_files,
+                config.join("git/config"),
+                WatchedFile::Configuration,
+            );
         }
-        for file in &external_files {
+        for file in external_files.keys() {
             self.check()?;
-            if let Some(parent) = file.ancestors().skip(1).find(|path| path.is_dir()) {
-                directories.insert(parent.to_path_buf());
+            if let Some(parent) = file.ancestors().skip(1).find_map(|ancestor| {
+                let parent = ancestor.canonicalize().ok()?;
+                parent.is_dir().then_some(parent)
+            }) {
+                directories.insert(parent);
             }
         }
         let info = identity.common.join("info");
@@ -811,31 +864,24 @@ fn run_input(
     cancel: &AtomicBool,
     source: crate::spawn_telemetry::Source,
 ) -> Result<Output> {
-    command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+    // A launch error means the helper never started. Once it has started,
+    // report its observed outcome without retrying Git.
     #[cfg(target_os = "linux")]
-    unsafe {
-        let parent = libc::getpid();
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != parent {
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
-    }
-    let mut child = crate::spawn_telemetry::measure(source, || command.spawn())
-        .context("starting local Git metadata command")?;
+    let (mut child, control) = if input.is_none()
+        && let Some((child, control)) = crate::git_child::start(command, source)
+    {
+        (child, Some(control))
+    } else {
+        (start_git(command, input.is_some(), source)?, None)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut child = start_git(command, input.is_some(), source)?;
     let result = (|| {
+        #[cfg(target_os = "linux")]
+        if let Some(control) = control {
+            crate::git_child::confirm_exec(control, deadline)
+                .context("starting local Git metadata command")?;
+        }
         let mut stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
         let mut stdin = child.stdin.take();
@@ -951,6 +997,37 @@ fn run_input(
     }
     let _ = child.wait();
     result
+}
+
+fn start_git(
+    command: &mut Command,
+    has_input: bool,
+    source: crate::spawn_telemetry::Source,
+) -> Result<Child> {
+    command
+        .stdin(if has_input {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let parent = libc::getpid();
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    crate::spawn_telemetry::measure(source, || command.spawn())
+        .context("starting local Git metadata command")
 }
 
 #[cfg(test)]

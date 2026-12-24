@@ -61,6 +61,8 @@ struct Cli {
     restart: bool,
 }
 fn main() {
+    #[cfg(target_os = "linux")]
+    bkpr_core::git_child::exec_if_requested();
     if let Err(error) = run(Cli::parse()) {
         eprintln!("bkprd: {error:#}");
         std::process::exit(1);
@@ -76,6 +78,9 @@ fn run(cli: Cli) -> Result<()> {
             cli.argv,
         );
     }
+
+    #[cfg(target_os = "linux")]
+    bkpr_core::git_child::configure();
 
     let socket = cli
         .socket

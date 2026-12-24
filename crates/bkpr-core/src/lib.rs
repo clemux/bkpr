@@ -13,6 +13,8 @@ use bkpr_protocol::scene_wire;
 mod control_lease;
 pub(crate) use control_lease::ControlLease;
 mod environment;
+#[cfg(target_os = "linux")]
+pub mod git_child;
 mod harness;
 mod harness_process;
 #[cfg(target_os = "linux")]

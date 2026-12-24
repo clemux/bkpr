@@ -1,6 +1,7 @@
 //! Spawn timing at the project, CI and terminal process owners.
 
 /// The daemon subsystem and workload that start a program.
+#[derive(Clone, Copy)]
 pub(crate) enum Source {
     ProjectGit,
     ProjectGitInput,

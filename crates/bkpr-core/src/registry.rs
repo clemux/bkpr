@@ -27,7 +27,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{BufWriter, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock},
@@ -3997,8 +3997,11 @@ fn persist_with_directory_sync(
     sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<u64> {
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(temporary.as_file_mut(), &durable_record(record))?;
-    temporary.as_file_mut().flush()?;
+    {
+        let mut writer = BufWriter::new(temporary.as_file_mut());
+        serde_json::to_writer(&mut writer, &durable_record(record))?;
+        writer.flush()?;
+    }
     let bytes = temporary.as_file().metadata()?.len();
     if bytes > MAX_RECORD {
         check_record_size(record)?;

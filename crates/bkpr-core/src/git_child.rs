@@ -103,7 +103,10 @@ pub(crate) fn start(command: &Command) -> Option<(Child, UnixStream)> {
 
 fn report_fallback(error: &io::Error) {
     if !FALLBACK_REPORTED.swap(true, Relaxed) {
-        eprintln!("bkprd: Git helper could not start, using direct Git execution: {error}");
+        let _ = writeln!(
+            io::stderr(),
+            "bkprd: Git helper could not start, using direct Git execution: {error}"
+        );
     }
 }
 

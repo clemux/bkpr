@@ -113,7 +113,18 @@ pub(super) fn save_title(state: &State, next: &mut Record, id: &str) {
 }
 
 fn same_display_title(kind: HarnessKind, previous: Option<&String>, title: &str) -> bool {
-    previous.is_some_and(|old| kind.display_title(old) == kind.display_title(title))
+    previous.is_some_and(|old| recovery_title_label(kind, old) == recovery_title_label(kind, title))
+}
+
+fn recovery_title_label(kind: HarnessKind, title: &str) -> &str {
+    if kind == HarnessKind::Codex
+        && let Some(label) = title
+            .strip_prefix(|character: char| ('\u{2800}'..='\u{28ff}').contains(&character))
+            .and_then(|title| title.strip_prefix(' '))
+    {
+        return label;
+    }
+    kind.display_title(title)
 }
 
 fn capture_title(
@@ -164,7 +175,7 @@ fn capture_title(
     };
     if descriptor.kind != harness.kind
         || descriptor.conversation_id != binding.id
-        || harness.kind.display_title(title).trim().is_empty()
+        || recovery_title_label(harness.kind, title).trim().is_empty()
     {
         return;
     }

@@ -577,6 +577,63 @@ fn recovery_titles_follow_the_bound_conversation_and_survive_exit_and_restart() 
 }
 
 #[test]
+fn codex_spinner_moves_in_the_live_title_without_rewriting_the_recovery_record() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let fixture = Fixture::new();
+    fs::copy("/bin/sh", fixture.home.join("native/codex")).unwrap();
+    let gate = fixture.home.join("title-commands");
+    let native_gate = std::ffi::CString::new(gate.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(native_gate.as_ptr(), 0o600) }, 0);
+    let (id, grant, peer) = seed_launch_command(
+        &fixture,
+        HarnessKind::Codex,
+        r#"
+        exec ./native/codex -c '
+            exec 3<>title-commands
+            printf "\033]0;Codex fixture ready\007"
+            IFS= read -r gate <&3
+            printf "\033]0;⠋ Agent heading\007"
+            IFS= read -r gate <&3
+            printf "\033]0;⠙ Agent heading\007"
+            IFS= read -r gate <&3
+            printf "\033]0;⠙ Different heading\007"
+            IFS= read -r hold <&3
+        '
+        "#,
+    );
+    let registry = &fixture.registry;
+    wait_recovery_title_fixture(&fixture, &id, "Codex fixture ready");
+    bind_native(registry, &grant, &peer, "codex-title-fixture").unwrap();
+    let record = fixture._root.path().join("registry.json");
+    let mut gate = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(gate)
+        .unwrap();
+    let mut advance = || std::io::Write::write_all(&mut gate, b"advance\n").unwrap();
+
+    advance();
+    wait_recovery_title_fixture(&fixture, &id, "⠋ Agent heading");
+    registry.flush_directories().unwrap();
+    let saved = fs::read(&record).unwrap();
+
+    advance();
+    wait_recovery_title_fixture(&fixture, &id, "⠙ Agent heading");
+    registry.flush_directories().unwrap();
+    assert_eq!(fs::read(&record).unwrap(), saved);
+    assert_eq!(
+        registry.recovery_candidates().unwrap()[0].title,
+        "⠋ Agent heading"
+    );
+
+    advance();
+    wait_recovery_title_fixture(&fixture, &id, "⠙ Different heading");
+    registry.flush_directories().unwrap();
+    let restored = read_record(fixture._root.path()).unwrap().unwrap();
+    assert_eq!(restored.recovery_titles[&id], "⠙ Different heading");
+}
+
+#[test]
 fn a_renamed_pane_overrides_an_already_saved_recovery_title() {
     let fixture = Fixture::new();
     let (id, grant, peer) = seed_launch_command(&fixture, HarnessKind::Omp, "IFS= read -r hold");

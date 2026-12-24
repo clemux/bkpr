@@ -12,7 +12,9 @@ worker sends OTLP protobuf to `/v1/metrics` and `/v1/traces`. Use a collector fo
 authentication and onward delivery. The worker checks the file at startup and
 every five seconds. Replace it atomically to change destinations. A missing or
 invalid file switches off metrics and traces. Use a private sandbox for on/off
-comparisons.
+comparisons. When the exporter cannot start, the worker keeps retrying and
+reports the failure once. Changing the endpoint or starting the exporter resets
+that limit.
 
 The exporter uses the maintained OpenTelemetry Rust SDK with OTLP/HTTP. A
 blocking HTTP client on exporter threads reuses one connection pool, has a

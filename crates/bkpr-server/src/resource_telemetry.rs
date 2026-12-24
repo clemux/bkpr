@@ -95,6 +95,7 @@ fn supervise(
     let mut next_sample = Instant::now();
     let mut active: Option<(Url, Telemetry)> = None;
     let mut reported_config_error = false;
+    let mut reported_export_error = None;
     while !signals.stopping.load(Ordering::Acquire) {
         if Instant::now() >= next_config_poll {
             next_config_poll = Instant::now() + INTERVAL;
@@ -112,6 +113,9 @@ fn supervise(
                     None
                 }
             };
+            if reported_export_error.as_ref() != endpoint.as_ref() {
+                reported_export_error = None;
+            }
             if endpoint.as_ref() != active.as_ref().map(|(endpoint, _)| endpoint) {
                 active = None;
                 if let Some(endpoint) = endpoint {
@@ -120,13 +124,16 @@ fn supervise(
                             resource_telemetry::set_active(Some(telemetry.measurements.clone()));
                             active = Some((endpoint, telemetry));
                             next_sample = Instant::now();
+                            reported_export_error = None;
                             diagnostics::record("telemetry.endpoint", None, "enabled");
                             report("resource telemetry enabled");
                         }
-                        Err(_) => {
+                        Err(_) if reported_export_error.is_none() => {
+                            reported_export_error = Some(endpoint);
                             diagnostics::record("telemetry.endpoint", None, "export_unavailable");
                             report("could not initialize resource telemetry");
                         }
+                        Err(_) => {}
                     }
                 }
             }

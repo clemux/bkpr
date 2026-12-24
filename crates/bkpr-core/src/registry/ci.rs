@@ -25,7 +25,20 @@ struct Identity {
     root: PathBuf,
     head: String,
     branch: Option<String>,
-    metadata: u64,
+    metadata: InputStamp,
+}
+
+/// Exact metadata generation and the cause supplied by its producer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct InputStamp {
+    generation: u64,
+    pub(super) cause: crate::ci_telemetry::Cause,
+}
+
+impl InputStamp {
+    pub(super) fn new(generation: u64, cause: crate::ci_telemetry::Cause) -> Self {
+        Self { generation, cause }
+    }
 }
 struct Binding {
     identity: Identity,
@@ -34,7 +47,7 @@ struct Binding {
     retry: Option<Instant>,
     project_error: bool,
     live: bool,
-    projected_metadata: Option<u64>,
+    projected_metadata: Option<InputStamp>,
     published_snapshot: Option<CiSnapshot>,
     published_schedule: Option<Schedule>,
 }
@@ -240,7 +253,7 @@ impl Worker {
                                 == Some(binding.identity.head.as_str())
                             && binding.identity.branch == repository.branch
                             && binding.identity.metadata
-                                == metadata.get(&project.cwd).copied().unwrap_or(0)
+                                == metadata.get(&project.cwd).copied().unwrap_or_default()
                             && binding.project_error == project.error.is_some()
                             && binding.retry.is_none_or(|due| due > Instant::now())
                     })
@@ -279,7 +292,7 @@ impl Worker {
                         pane.id.clone(),
                         (
                             Identity {
-                                metadata: metadata.get(&cwd).copied().unwrap_or(0),
+                                metadata: metadata.get(&cwd).copied().unwrap_or_default(),
                                 cwd,
                                 root: repository.root.clone(),
                                 head: repository.head_sha.clone()?,
@@ -381,6 +394,16 @@ impl Worker {
                 .bindings
                 .get(&id)
                 .and_then(|binding| binding.published_snapshot.clone());
+            #[cfg(feature = "resource-telemetry")]
+            let mut observed = if project_error {
+                None
+            } else {
+                crate::ci_telemetry::observe(if retired {
+                    identity.metadata.cause
+                } else {
+                    crate::ci_telemetry::Cause::Unattributed
+                })
+            };
             let result = if project_error {
                 Err(anyhow::anyhow!("local project source is unavailable"))
             } else {
@@ -392,6 +415,10 @@ impl Worker {
                 {
                     source.generation = previous.as_ref().map_or(0, |old| old.generation);
                     let equivalent = previous.as_ref() == Some(&source);
+                    #[cfg(feature = "resource-telemetry")]
+                    if equivalent && let Some(observed) = &mut observed {
+                        observed.equivalent();
+                    }
                     if !equivalent || retired {
                         self.next_source_generation = self.next_source_generation.wrapping_add(1);
                         source.generation = self.next_source_generation;
@@ -557,7 +584,7 @@ impl Worker {
         let inputs = inner.ci_inputs.lock().unwrap();
         let mut changed = false;
         for (id, identity, snapshot, base) in updates {
-            if inputs.get(&identity.cwd).copied().unwrap_or(0) != identity.metadata {
+            if inputs.get(&identity.cwd).copied().unwrap_or_default() != identity.metadata {
                 continue;
             }
             let Some(pane) = state

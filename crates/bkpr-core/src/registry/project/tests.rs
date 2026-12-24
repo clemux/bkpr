@@ -528,7 +528,7 @@ fn metadata_events_advance_ci_inputs_even_when_repository_facts_do_not_change() 
         .unwrap()
         .get(&cwd)
         .copied()
-        .unwrap_or(0);
+        .unwrap_or_default();
     fixture
         .worker
         .event_sender
@@ -540,6 +540,7 @@ fn metadata_events_advance_ci_inputs_even_when_repository_facts_do_not_change() 
     fixture.worker.drain_events();
     let after = fixture.registry.inner.ci_inputs.lock().unwrap()[&cwd];
     assert!(after > before);
+    assert_eq!(after.cause, crate::ci_telemetry::Cause::WatchedMetadata);
     fixture
         .worker
         .event_sender

@@ -910,8 +910,10 @@ impl Registry {
                 .ci_input_generation
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                 .wrapping_add(1);
-            epochs.insert(previous_cwd.to_owned(), epoch);
-            epochs.insert(project_cwd.to_owned(), epoch);
+            let input =
+                super::ci::InputStamp::new(epoch, crate::ci_telemetry::Cause::ForegroundCwd);
+            epochs.insert(previous_cwd.to_owned(), input);
+            epochs.insert(project_cwd.to_owned(), input);
         }
         if info
             .project

@@ -607,20 +607,23 @@ impl Worker {
                         .iter()
                         .filter_map(|(cwd, key)| {
                             let entry = self.cache.get(key)?;
-                            (self.rebind.contains(cwd)
-                                || event.paths.iter().any(|path| {
-                                    relevant(entry, path)
-                                        && (metadata_change(entry, path)
-                                            || path.file_name().is_some_and(|name| {
-                                                matches!(
-                                                    name.to_str(),
-                                                    Some(
-                                                        "config" | ".gitconfig" | "config.worktree"
-                                                    )
-                                                )
-                                            }))
-                                }))
-                            .then(|| cwd.clone())
+                            let cause = if self.rebind.contains(cwd) {
+                                crate::ci_telemetry::Cause::RepositoryRebind
+                            } else if event.paths.iter().any(|path| {
+                                relevant(entry, path)
+                                    && (metadata_change(entry, path)
+                                        || path.file_name().is_some_and(|name| {
+                                            matches!(
+                                                name.to_str(),
+                                                Some("config" | ".gitconfig" | "config.worktree")
+                                            )
+                                        }))
+                            }) {
+                                crate::ci_telemetry::Cause::WatchedMetadata
+                            } else {
+                                return None;
+                            };
+                            Some((cwd.clone(), cause))
                         })
                         .collect();
                     self.invalidate_ci(ci_dirty);
@@ -666,7 +669,13 @@ impl Worker {
         }
     }
     fn invalidate_all(&mut self, reason: &str) {
-        self.invalidate_ci(self.bindings.keys().cloned().collect());
+        self.invalidate_ci(
+            self.bindings
+                .keys()
+                .cloned()
+                .map(|cwd| (cwd, crate::ci_telemetry::Cause::WatcherResync))
+                .collect(),
+        );
         for entry in self.cache.values_mut() {
             entry.invalidate(true);
             entry.identity_known = false;
@@ -682,7 +691,7 @@ impl Worker {
         self.installed.clear();
         self.watch_retry = Some(Instant::now());
     }
-    fn invalidate_ci(&self, cwds: Vec<PathBuf>) {
+    fn invalidate_ci(&self, cwds: Vec<(PathBuf, crate::ci_telemetry::Cause)>) {
         if cwds.is_empty() {
             return;
         }
@@ -694,8 +703,8 @@ impl Worker {
             .ci_input_generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        for cwd in cwds {
-            inputs.insert(cwd, epoch);
+        for (cwd, cause) in cwds {
+            inputs.insert(cwd, ci::InputStamp::new(epoch, cause));
         }
         drop(inputs);
         let _ = inner.ci_wake.try_send(());

@@ -75,7 +75,14 @@ The resource identifies `bkprd` by `daemon_id`, `service.instance.id` and
   `git config`, `git remote` or another Git operation), CI provider batches
   (`gh graphql`) and PTY launches. The metric contains no arguments or user
   command names. Successful starts equal attempts minus failures. Wall time
-  ends when the start call returns.
+  ends when the start call returns. The `metadata_with_stdin` trigger isolates
+  project Git calls that read request data.
+- `bkpr.ci.discovery.attempts` counts actual CI source discovery calls, and
+  `equivalent` counts those returning the same source as before. Each group
+  records the last known cause of the metadata generation change, when there
+  was one: watched metadata, repository rebinding, watcher resynchronization
+  or foreground CWD change. Failures and sources that disappear remain part
+  of the attempted count.
 
 Thread roles, scan paths and command classes are bounded metric labels. Pane
 UUIDs appear only on the capped collection span events. Exports contain byte

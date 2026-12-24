@@ -177,13 +177,10 @@ fn provider_remote_tip_and_local_head_remain_distinct_and_ordinary_wakes_are_idl
     assert_eq!(fixture.project("pane").ci, Some(ci));
     assert_eq!(fixture.registry.snapshot().unwrap().revision, revision);
     assert_eq!(fixture.worker.monitor.timeout(), -1);
-    fixture
-        .registry
-        .inner
-        .ci_inputs
-        .lock()
-        .unwrap()
-        .insert(fixture.root.path().to_owned(), 1);
+    fixture.registry.inner.ci_inputs.lock().unwrap().insert(
+        fixture.root.path().to_owned(),
+        InputStamp::new(1, crate::ci_telemetry::Cause::WatchedMetadata),
+    );
     fixture.sync();
     assert_eq!(
         fixture.worker.bindings["pane"]
@@ -208,13 +205,10 @@ fn tracking_only_push_changes_revive_completed_queries_without_changing_project_
     fixture.pass("pane", "old-provider-tip");
     let before = fixture.project("pane").repository;
     fixture.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    fixture
-        .registry
-        .inner
-        .ci_inputs
-        .lock()
-        .unwrap()
-        .insert(fixture.root.path().to_owned(), 1);
+    fixture.registry.inner.ci_inputs.lock().unwrap().insert(
+        fixture.root.path().to_owned(),
+        InputStamp::new(1, crate::ci_telemetry::Cause::WatchedMetadata),
+    );
     fixture.sync();
     assert_eq!(fixture.project("pane").repository, before);
     assert!(
@@ -328,13 +322,10 @@ fn metadata_a_to_b_to_a_cannot_publish_an_unpublished_old_response() {
         .worker
         .monitor
         .finish_json_fixture(std::slice::from_ref(&old), value.clone());
-    fixture
-        .registry
-        .inner
-        .ci_inputs
-        .lock()
-        .unwrap()
-        .insert(fixture.root.path().to_owned(), 2);
+    fixture.registry.inner.ci_inputs.lock().unwrap().insert(
+        fixture.root.path().to_owned(),
+        InputStamp::new(2, crate::ci_telemetry::Cause::WatchedMetadata),
+    );
     fixture.sync();
     let current = fixture.worker.bindings["pane"].source.as_ref().unwrap();
     assert_ne!(current.generation, old.generation);
@@ -568,13 +559,10 @@ fn publication_ignores_unrelated_global_churn_but_rejects_a_changed_target_epoch
         .ci_input_generation
         .fetch_add(1, Ordering::AcqRel)
         + 1;
-    fixture
-        .registry
-        .inner
-        .ci_inputs
-        .lock()
-        .unwrap()
-        .insert(fixture.root.path().to_owned(), epoch);
+    fixture.registry.inner.ci_inputs.lock().unwrap().insert(
+        fixture.root.path().to_owned(),
+        InputStamp::new(epoch, crate::ci_telemetry::Cause::WatchedMetadata),
+    );
     fixture.worker.publish(&fixture.registry.inner);
     assert_eq!(fixture.project("pane").ci, Some(published));
     assert_eq!(fixture.registry.snapshot().unwrap().revision, revision);
@@ -898,13 +886,10 @@ impl Fixture {
 fn a_result_from_a_retired_source_leaves_its_transition_for_the_next_fetch() {
     let mut fixture = Fixture::with_running_job();
     fixture.reply(job("COMPLETED", json!("FAILURE")));
-    fixture
-        .registry
-        .inner
-        .ci_inputs
-        .lock()
-        .unwrap()
-        .insert(fixture.root.path().to_owned(), 2);
+    fixture.registry.inner.ci_inputs.lock().unwrap().insert(
+        fixture.root.path().to_owned(),
+        InputStamp::new(2, crate::ci_telemetry::Cause::WatchedMetadata),
+    );
     fixture.accept();
     assert!(fixture.worker.outbox.due().is_none());
     fixture.sync();
@@ -921,13 +906,10 @@ fn a_published_final_result_keeps_its_transition_when_its_source_is_retired() {
     let mut fixture = Fixture::with_running_job();
     fixture.reply(job("COMPLETED", json!("FAILURE")));
     fixture.accept();
-    fixture
-        .registry
-        .inner
-        .ci_inputs
-        .lock()
-        .unwrap()
-        .insert(fixture.root.path().to_owned(), 2);
+    fixture.registry.inner.ci_inputs.lock().unwrap().insert(
+        fixture.root.path().to_owned(),
+        InputStamp::new(2, crate::ci_telemetry::Cause::WatchedMetadata),
+    );
     fixture.sync();
     // The equivalent source restores the finished snapshot, so nothing fetches it again.
     assert_eq!(fixture.worker.monitor.timeout(), -1);

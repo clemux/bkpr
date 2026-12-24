@@ -3,6 +3,7 @@
 /// The daemon subsystem and workload that start a program.
 pub(crate) enum Source {
     ProjectGit,
+    ProjectGitInput,
     CiRevParse,
     CiConfig,
     CiRemote,
@@ -39,8 +40,9 @@ mod counters {
         time::Instant,
     };
 
-    const SOURCES: [(&str, &str, &str); 7] = [
+    const SOURCES: [(&str, &str, &str); 8] = [
         ("project", "git", "metadata"),
+        ("project", "git.check-attr", "metadata_with_stdin"),
         ("ci", "git.rev-parse", "source_discovery"),
         ("ci", "git.config", "source_discovery"),
         ("ci", "git.remote", "source_discovery"),

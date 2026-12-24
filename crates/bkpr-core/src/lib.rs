@@ -3,6 +3,7 @@
 
 pub mod authority;
 pub mod channels;
+pub mod ci_telemetry;
 pub mod daemon;
 pub mod diagnostics;
 pub mod notifications;

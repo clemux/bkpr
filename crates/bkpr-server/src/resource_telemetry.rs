@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use bkpr_core::{
+    ci_telemetry::{self, DiscoverySnapshot},
     pane_telemetry,
     request_telemetry::{self, TimingSnapshot},
     resource_telemetry::{self, ScanSnapshot},
@@ -113,6 +114,8 @@ struct Telemetry {
     _request_metrics: TimingMetrics,
     _wait_metrics: TimingMetrics,
     _spawn_metrics: SpawnMetrics,
+    _ci_passes: ObservableCounter<u64>,
+    _ci_equivalent: ObservableCounter<u64>,
     collection_wall: Gauge<f64>,
     output_bytes: Counter<u64>,
     previous_output_bytes: u64,
@@ -197,6 +200,10 @@ impl Telemetry {
                 request_telemetry::waits,
             ),
             _spawn_metrics: SpawnMetrics::new(&meter),
+            _ci_passes: ci_counter(&meter, "bkpr.ci.discovery.attempts", |sample| sample.passes),
+            _ci_equivalent: ci_counter(&meter, "bkpr.ci.discovery.equivalent", |sample| {
+                sample.equivalent
+            }),
             collection_wall: meter
                 .f64_gauge("bkpr.telemetry.collect.duration")
                 .with_unit("s")
@@ -260,6 +267,24 @@ impl Telemetry {
             .record(start.elapsed().as_secs_f64(), &[]);
         span.end();
     }
+}
+
+fn ci_counter(
+    meter: &Meter,
+    name: &'static str,
+    value: fn(&DiscoverySnapshot) -> u64,
+) -> ObservableCounter<u64> {
+    meter
+        .u64_observable_counter(name)
+        .with_callback(move |observer| {
+            for sample in ci_telemetry::snapshots() {
+                observer.observe(
+                    value(&sample),
+                    &[KeyValue::new("ci.metadata.cause", sample.cause)],
+                );
+            }
+        })
+        .build()
 }
 
 struct SaveMetrics {

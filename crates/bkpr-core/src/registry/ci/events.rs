@@ -276,13 +276,13 @@ impl Binding {
     /// The pane still shows the checkout and branch this source was discovered from, and
     /// that discovery succeeded. A newer local commit doesn't untie an agent from its
     /// pull request.
-    fn verifies(&self, pane: &PaneInfo, inputs: &BTreeMap<PathBuf, u64>) -> bool {
+    fn verifies(&self, pane: &PaneInfo, inputs: &BTreeMap<PathBuf, InputStamp>) -> bool {
         self.live
             && self.error.is_none()
             && !self.project_error
             && pane.status == PaneStatus::Running
             && project::effective_cwd(pane) == self.identity.cwd
-            && inputs.get(&self.identity.cwd).copied().unwrap_or(0) == self.identity.metadata
+            && inputs.get(&self.identity.cwd).copied().unwrap_or_default() == self.identity.metadata
             && pane
                 .project
                 .as_ref()
@@ -311,7 +311,7 @@ impl Worker {
     pub(super) fn settle_observations(
         &self,
         state: &State,
-        inputs: &BTreeMap<PathBuf, u64>,
+        inputs: &BTreeMap<PathBuf, InputStamp>,
     ) -> Settled {
         let mut settled = Vec::new();
         let observed: Vec<_> = self.monitor.observed_sources().cloned().collect();

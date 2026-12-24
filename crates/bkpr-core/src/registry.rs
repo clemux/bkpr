@@ -305,7 +305,7 @@ struct Inner {
     /// Runs before usage groups are compared, and with true once an update was taken.
     #[cfg(test)]
     during_row_compare: Mutex<Option<RowCompareHook>>,
-    ci_inputs: Mutex<BTreeMap<PathBuf, u64>>,
+    ci_inputs: Mutex<BTreeMap<PathBuf, ci::InputStamp>>,
     ci_input_generation: std::sync::atomic::AtomicU64,
     public_handles: std::sync::atomic::AtomicUsize,
     shutdown_result: Mutex<Option<std::result::Result<(), String>>>,

@@ -304,7 +304,7 @@ impl<'a> Git<'a> {
             Some(&tracked),
             self.deadline.min(Instant::now() + CHILD_TIMEOUT),
             self.cancel,
-            crate::spawn_telemetry::Source::ProjectGit,
+            crate::spawn_telemetry::Source::ProjectGitInput,
         )?;
         ensure!(
             output.status.success(),

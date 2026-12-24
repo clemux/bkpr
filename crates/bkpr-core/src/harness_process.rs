@@ -411,7 +411,7 @@ mod platform {
         let birth_ticks = fields.nth(13)?.parse().ok()?;
         #[cfg(feature = "resource-telemetry")]
         if state == "Z" {
-            crate::resource_telemetry::zombie_stat(parent, _prefix);
+            crate::resource_telemetry::zombie_stat(pid, birth_ticks, parent, _prefix);
         }
         Some(Process {
             pid,

@@ -55,7 +55,10 @@ pub(crate) fn sample_owned() -> Result<HashMap<i32, process::Process>> {
     if retained.is_empty() {
         return Ok(HashMap::new());
     }
-    process::ownership_snapshot(retained)
+    let table = process::ownership_snapshot(retained.iter().map(|(&pid, &birth)| (pid, birth)))?;
+    #[cfg(feature = "resource-telemetry")]
+    crate::resource_telemetry::classify_owned_zombies(&retained, &table);
+    Ok(table)
 }
 
 /// Called only by the existing off-path shared sampler, never an input actor.
@@ -220,7 +223,12 @@ impl Tracked {
                 return true;
             }
             // Exact PID only: ECHILD leaves another parent's wait ownership alone.
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) != pid }
+            let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) == pid };
+            #[cfg(feature = "resource-telemetry")]
+            if reaped {
+                crate::resource_telemetry::adoptee_reaped();
+            }
+            !reaped
         });
     }
 }

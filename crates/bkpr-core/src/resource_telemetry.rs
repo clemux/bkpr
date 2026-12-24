@@ -1,7 +1,7 @@
 //! Opt-in, bounded measurements of the existing process scans.
 
 use std::{
-    cell::Cell,
+    cell::RefCell,
     sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     time::Instant,
 };
@@ -15,9 +15,11 @@ const SCAN_LABELS: [&str; 4] = [
     "discovery_scoped",
 ];
 static BARRIER_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static ADOPTEE_REAPS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    static TALLY: Cell<Option<Tally>> = const { Cell::new(None) };
+    static TALLY: RefCell<Option<Tally>> = const { RefCell::new(None) };
 }
 
 /// Turn on process scan measurement for this daemon.
@@ -56,12 +58,47 @@ pub struct ScanSnapshot {
     pub daemon_child_zombie_reads: Option<u64>,
     /// Direct-child zombie stat reads split into git, bwrap and other.
     pub daemon_child_zombie_commands: Option<[u64; 3]>,
+    /// Unique zombie children in the latest scoped result, split into children
+    /// with an exact retained pane identity and children without one.
+    pub daemon_child_zombies_by_ownership: Option<[u32; 2]>,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 struct Tally {
     zombies: u64,
     child_commands: [u64; 3],
+    #[cfg(target_os = "linux")]
+    scoped: Option<OwnedZombieTally>,
+    #[cfg(target_os = "linux")]
+    daemon_pid: i32,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct OwnedZombieTally {
+    identities: std::collections::HashSet<(i32, u64)>,
+    counts: Option<[u32; 2]>,
+}
+
+#[cfg(target_os = "linux")]
+impl OwnedZombieTally {
+    fn classify(
+        &mut self,
+        daemon: i32,
+        retained: &std::collections::BTreeMap<i32, u64>,
+        table: &std::collections::HashMap<i32, crate::harness_process::Process>,
+    ) {
+        let mut counts = [0; 2];
+        for &(pid, birth) in &self.identities {
+            if table
+                .get(&pid)
+                .is_some_and(|p| p.parent == daemon && p.birth_ticks == birth)
+            {
+                counts[usize::from(retained.get(&pid) != Some(&birth))] += 1;
+            }
+        }
+        self.counts = Some(counts);
+    }
 }
 
 struct ScanCounters {
@@ -76,6 +113,7 @@ struct ScanCounters {
     entries: AtomicU64,
     zombies: AtomicU64,
     child_commands: [AtomicU64; 3],
+    ownership_zombies: AtomicU64,
     succeeded: AtomicBool,
 }
 
@@ -93,6 +131,7 @@ impl ScanCounters {
             entries: AtomicU64::new(0),
             zombies: AtomicU64::new(0),
             child_commands: [const { AtomicU64::new(0) }; 3],
+            ownership_zombies: AtomicU64::new(u64::MAX),
             succeeded: AtomicBool::new(false),
         }
     }
@@ -131,6 +170,7 @@ pub fn scans() -> [ScanSnapshot; 4] {
         let available = c.succeeded.load(std::sync::atomic::Ordering::Acquire);
         let linux = available && cfg!(target_os = "linux");
         let commands = linux.then(|| c.child_commands.each_ref().map(|n| n.load(Relaxed)));
+        let ownership_zombies = c.ownership_zombies.load(Relaxed);
         ScanSnapshot {
             kind: SCAN_LABELS[i],
             count: c.count.load(Relaxed),
@@ -144,6 +184,8 @@ pub fn scans() -> [ScanSnapshot; 4] {
             zombie_reads: linux.then(|| c.zombies.load(Relaxed)),
             daemon_child_zombie_reads: commands.map(|counts| counts.iter().sum()),
             daemon_child_zombie_commands: commands,
+            daemon_child_zombies_by_ownership: (ownership_zombies != u64::MAX)
+                .then_some([(ownership_zombies >> 32) as u32, ownership_zombies as u32]),
         }
     })
 }
@@ -167,6 +209,19 @@ pub(crate) fn barrier_timeout() {
     }
 }
 
+/// Successful exact-PID waits by the Linux adopted pane child reaper.
+#[cfg(target_os = "linux")]
+pub fn successful_adoptee_reaps() -> u64 {
+    ADOPTEE_REAPS.load(Relaxed)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn adoptee_reaped() {
+    if enabled() {
+        ADOPTEE_REAPS.fetch_add(1, Relaxed);
+    }
+}
+
 pub(crate) fn scan<K, V>(
     kind: ScanKind,
     operation: impl FnOnce() -> anyhow::Result<std::collections::HashMap<K, V>>,
@@ -176,7 +231,15 @@ pub(crate) fn scan<K, V>(
     }
     let started = Instant::now();
     let cpu_started = thread_cpu_us();
-    TALLY.set(Some(Tally::default()));
+    #[cfg(target_os = "linux")]
+    let tally = Tally {
+        scoped: matches!(kind, ScanKind::OwnershipScoped).then(OwnedZombieTally::default),
+        daemon_pid: std::process::id() as i32,
+        ..Tally::default()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let tally = Tally::default();
+    TALLY.set(Some(tally));
     let result = operation();
     let cpu_elapsed = cpu_started.and_then(|before| thread_cpu_us()?.checked_sub(before));
     let tally = TALLY.take().unwrap_or_default();
@@ -189,6 +252,16 @@ pub(crate) fn scan<K, V>(
             counters.zombies.store(tally.zombies, Relaxed);
             for (counter, count) in counters.child_commands.iter().zip(tally.child_commands) {
                 counter.store(count, Relaxed);
+            }
+            #[cfg(target_os = "linux")]
+            if matches!(kind, ScanKind::OwnershipScoped) {
+                let counts = tally.scoped.and_then(|scope| scope.counts);
+                counters.ownership_zombies.store(
+                    counts.map_or(u64::MAX, |[known, unknown]| {
+                        (u64::from(known) << 32) | u64::from(unknown)
+                    }),
+                    Relaxed,
+                );
             }
             counters
                 .succeeded
@@ -229,20 +302,38 @@ fn thread_cpu_us() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn zombie_stat(parent: i32, prefix: &str) {
-    if let Some(mut tally) = TALLY.get() {
-        tally.zombies += 1;
-        if parent == std::process::id() as i32 {
-            let command = prefix.split_once('(').map(|(_, name)| name);
-            let bucket = match command {
-                Some("git") => 0,
-                Some("bwrap") => 1,
-                _ => 2,
-            };
-            tally.child_commands[bucket] += 1;
+pub(crate) fn zombie_stat(pid: i32, birth: u64, parent: i32, prefix: &str) {
+    TALLY.with_borrow_mut(|current| {
+        if let Some(tally) = current {
+            tally.zombies += 1;
+            if parent == tally.daemon_pid {
+                let command = prefix.split_once('(').map(|(_, name)| name);
+                let bucket = match command {
+                    Some("git") => 0,
+                    Some("bwrap") => 1,
+                    _ => 2,
+                };
+                tally.child_commands[bucket] += 1;
+                if let Some(scoped) = &mut tally.scoped {
+                    scoped.identities.insert((pid, birth));
+                }
+            }
         }
-        TALLY.set(Some(tally));
-    }
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn classify_owned_zombies(
+    retained: &std::collections::BTreeMap<i32, u64>,
+    table: &std::collections::HashMap<i32, crate::harness_process::Process>,
+) {
+    TALLY.with_borrow_mut(|current| {
+        if let Some(tally) = current
+            && let Some(scoped) = &mut tally.scoped
+        {
+            scoped.classify(tally.daemon_pid, retained, table);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -263,5 +354,36 @@ mod tests {
         assert_eq!(scans.max_us.load(Relaxed), 42);
         assert_eq!(scans.cpu_total_us.load(Relaxed), 12);
         assert_eq!(scans.cpu_samples.load(Relaxed), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_zombies_count_only_current_direct_children_with_exact_identity() {
+        use crate::harness_process::Process;
+        let process = |pid, parent, birth_ticks| Process {
+            pid,
+            parent,
+            birth_ticks,
+            group: 0,
+            foreground: 0,
+            tty: 0,
+            stopped: true,
+            identity: String::new(),
+            session: 0,
+        };
+        let mut tally = OwnedZombieTally {
+            identities: [(2, 20), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60)].into(),
+            counts: None,
+        };
+        let retained = [(2, 20), (3, 31)].into();
+        let table = [
+            (2, process(2, 1, 20)),
+            (3, process(3, 1, 30)),
+            (4, process(4, 1, 41)),
+            (6, process(6, 7, 60)),
+        ]
+        .into();
+        tally.classify(1, &retained, &table);
+        assert_eq!(tally.counts, Some([1, 1]));
     }
 }

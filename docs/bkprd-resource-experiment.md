@@ -39,8 +39,13 @@ The resource identifies `bkprd` by `daemon_id`, `service.instance.id` and
   `cpu_samples` counts scans with a CPU measurement. The latest successful
   scan's result has its entry count and
   zombie stat reads. A repeated kernel stat read can count the same PID twice.
-  Daemon-child zombie reads are grouped into git, bwrap and other. A daemon
-  parent PID does not establish whether a child was ever tracked by a pane.
+  Daemon-child zombie reads are grouped into git, bwrap and other.
+- `bkpr.process.scan.daemon_child_zombies` counts unique direct zombie children
+  in the latest successful ownership scan. `linked` means the PID and birth
+  time were retained by a pane when the scan began. `unproven` means that
+  retained identity was absent at scan start. A skipped or fallback scan has
+  no new classified observation. `bkpr.process.adopted_reaps` counts successful
+  waits by the pane child reaper.
 - `bkpr.process.barrier.timeouts`, `bkpr.telemetry.collect.duration` and a
   `bkprd.resource.collect` span for the collection itself. Pair the telemetry
   thread role and collection wall time with whole-daemon CPU and memory in

@@ -107,6 +107,8 @@ struct Telemetry {
     previous_scans: [Option<ScanSnapshot>; 4],
     previous_timeouts: u64,
     #[cfg(target_os = "linux")]
+    previous_adopted_reaps: u64,
+    #[cfg(target_os = "linux")]
     usage: Option<UsageMetrics>,
 }
 
@@ -174,6 +176,8 @@ impl Telemetry {
             previous_scans: [None; 4],
             previous_timeouts: 0,
             #[cfg(target_os = "linux")]
+            previous_adopted_reaps: 0,
+            #[cfg(target_os = "linux")]
             usage: UsageMetrics::new(&meter),
         })
     }
@@ -200,6 +204,14 @@ impl Telemetry {
             .barrier_timeouts
             .add(timeouts.saturating_sub(self.previous_timeouts), &[]);
         self.previous_timeouts = timeouts;
+        #[cfg(target_os = "linux")]
+        {
+            let reaped = resource_telemetry::successful_adoptee_reaps();
+            self.scans
+                .adopted_reaps
+                .add(reaped.saturating_sub(self.previous_adopted_reaps), &[]);
+            self.previous_adopted_reaps = reaped;
+        }
         span.set_attribute(KeyValue::new("bkpr.scans.attempts", attempts as i64));
         span.set_attribute(KeyValue::new("bkpr.scans.failures", failures as i64));
         #[cfg(target_os = "linux")]
@@ -225,6 +237,9 @@ struct ScanMetrics {
     zombie_reads: Gauge<u64>,
     daemon_child_zombie_reads: Gauge<u64>,
     daemon_child_zombie_commands: Gauge<u64>,
+    daemon_child_zombies: Gauge<u64>,
+    #[cfg(target_os = "linux")]
+    adopted_reaps: Counter<u64>,
     barrier_timeouts: Counter<u64>,
 }
 
@@ -268,6 +283,11 @@ impl ScanMetrics {
             daemon_child_zombie_commands: meter
                 .u64_gauge("bkpr.process.scan.daemon_child_zombie_command_reads")
                 .build(),
+            daemon_child_zombies: meter
+                .u64_gauge("bkpr.process.scan.daemon_child_zombies")
+                .build(),
+            #[cfg(target_os = "linux")]
+            adopted_reaps: meter.u64_counter("bkpr.process.adopted_reaps").build(),
             barrier_timeouts: meter.u64_counter("bkpr.process.barrier.timeouts").build(),
         }
     }
@@ -319,6 +339,14 @@ impl ScanMetrics {
                         kind[0].clone(),
                         KeyValue::new("process.command_class", command),
                     ],
+                );
+            }
+        }
+        if let Some(counts) = now.daemon_child_zombies_by_ownership {
+            for (ownership, count) in ["linked", "unproven"].into_iter().zip(counts) {
+                self.daemon_child_zombies.record(
+                    u64::from(count),
+                    &[kind[0].clone(), KeyValue::new("pane.ownership", ownership)],
                 );
             }
         }

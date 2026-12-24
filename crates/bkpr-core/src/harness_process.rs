@@ -397,7 +397,7 @@ mod platform {
         os::unix::{ffi::OsStringExt, fs::MetadataExt},
     };
     fn parse_stat(pid: i32, stat: &str, boot: &str, include_exited: bool) -> Option<Process> {
-        let (_, tail) = stat.rsplit_once(") ")?;
+        let (_prefix, tail) = stat.rsplit_once(") ")?;
         let mut fields = tail.split_whitespace();
         let state = fields.next()?;
         if !include_exited && matches!(state, "Z" | "X") {
@@ -409,6 +409,10 @@ mod platform {
         let tty = fields.next()?.parse::<i64>().ok()? as u64;
         let foreground = fields.next()?.parse().ok()?;
         let birth_ticks = fields.nth(13)?.parse().ok()?;
+        #[cfg(feature = "resource-telemetry")]
+        if state == "Z" {
+            crate::resource_telemetry::zombie_stat(parent, _prefix);
+        }
         Some(Process {
             pid,
             parent,
@@ -560,6 +564,19 @@ mod platform {
     /// Observe only the current pane trees. Child lists are best-effort discovery,
     /// never evidence of process exit or a source of cleanup ownership.
     pub(crate) fn pane_snapshot<'a>(
+        roots: impl IntoIterator<Item = &'a Process>,
+    ) -> Result<HashMap<i32, Process>> {
+        let scan = || pane_descendants(roots);
+        #[cfg(feature = "resource-telemetry")]
+        return crate::resource_telemetry::scan(
+            crate::resource_telemetry::ScanKind::DiscoveryScoped,
+            scan,
+        );
+        #[cfg(not(feature = "resource-telemetry"))]
+        scan()
+    }
+
+    fn pane_descendants<'a>(
         roots: impl IntoIterator<Item = &'a Process>,
     ) -> Result<HashMap<i32, Process>> {
         require_children_abi()?;

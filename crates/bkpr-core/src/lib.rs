@@ -19,6 +19,8 @@ mod managed_x11;
 #[cfg(target_os = "linux")]
 pub use managed_x11::run_managed_x11_supervisor;
 pub mod registry;
+#[cfg(feature = "resource-telemetry")]
+pub mod resource_telemetry;
 mod search;
 mod selection;
 mod ssh_agent;

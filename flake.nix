@@ -74,6 +74,7 @@
           bkpr =
             (pkgs.callPackage ./nix/packages/bkpr/package.nix {
               inherit libghostty-vt;
+              resourceTelemetryRevision = self.rev or "dirty";
             }).overrideAttrs
               {
                 inherit src version;

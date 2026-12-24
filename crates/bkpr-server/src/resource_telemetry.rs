@@ -1,0 +1,391 @@
+//! Optional OTLP export for the local daemon resource experiment.
+
+use anyhow::{Context, Result, ensure};
+use bkpr_core::resource_telemetry::{self, ScanSnapshot};
+use opentelemetry::{
+    KeyValue,
+    metrics::{Counter, Gauge, Meter, MeterProvider},
+    trace::{Span, Tracer, TracerProvider},
+};
+use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
+use opentelemetry_sdk::{
+    Resource,
+    metrics::{PeriodicReader, SdkMeterProvider},
+    trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider},
+};
+use std::{
+    fs::{self, File},
+    io::Read,
+    path::Path,
+    sync::mpsc::{self, RecvTimeoutError, Sender},
+    thread,
+    time::{Duration, Instant},
+};
+use url::Url;
+
+const CONFIG_NAME: &str = "resource-telemetry-endpoint";
+const INTERVAL: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(super) fn start(root: &Path, instance: &str) -> Option<Sender<()>> {
+    match start_worker(root, instance) {
+        Ok(worker) => worker,
+        Err(error) => {
+            eprintln!("bkprd: resource telemetry disabled: {error:#}");
+            None
+        }
+    }
+}
+
+fn start_worker(root: &Path, instance: &str) -> Result<Option<Sender<()>>> {
+    let path = root.join(CONFIG_NAME);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => ensure!(metadata.is_file(), "{CONFIG_NAME} must be a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("checking resource telemetry configuration"),
+    }
+    let file = File::open(path).context("opening resource telemetry configuration")?;
+    let mut config = String::new();
+    file.take(1025).read_to_string(&mut config)?;
+    ensure!(config.len() <= 1024, "{CONFIG_NAME} exceeds 1024 bytes");
+    let endpoint =
+        Url::parse(config.trim()).map_err(|_| anyhow::anyhow!("invalid OTLP base URL"))?;
+    ensure!(
+        endpoint.scheme() == "http"
+            && endpoint.host_str().is_some()
+            && endpoint.username().is_empty()
+            && endpoint.password().is_none()
+            && endpoint.query().is_none()
+            && endpoint.fragment().is_none(),
+        "{CONFIG_NAME} must contain a credential-free HTTP base URL"
+    );
+    // The pinned OTLP exporter merges headers from the environment, even with
+    // an explicit destination. Do not send headers intended for another service.
+    for name in [
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    ] {
+        ensure!(
+            std::env::var_os(name).is_none_or(|value| value.is_empty()),
+            "ambient {name} is incompatible with {CONFIG_NAME}"
+        );
+    }
+    let (stop, receiver) = mpsc::channel();
+    let instance = instance.to_owned();
+    thread::Builder::new()
+        .name("bkpr-telemetry".into())
+        .spawn(move || {
+            let telemetry = match Telemetry::new(&endpoint, instance) {
+                Ok(telemetry) => telemetry,
+                Err(_) => {
+                    eprintln!("bkprd: could not initialize resource telemetry exporter");
+                    return;
+                }
+            };
+            resource_telemetry::enable();
+            eprintln!("bkprd: resource telemetry enabled");
+            let mut telemetry = telemetry;
+            loop {
+                telemetry.sample();
+                if receiver.recv_timeout(INTERVAL) != Err(RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        })
+        .context("starting resource telemetry worker")?;
+    Ok(Some(stop))
+}
+
+struct Telemetry {
+    // Keep the providers alive with the worker. Their bounded shutdown stays
+    // off the host shutdown path.
+    _metrics: SdkMeterProvider,
+    traces: SdkTracerProvider,
+    scans: ScanMetrics,
+    collection_wall: Gauge<f64>,
+    previous_scans: [Option<ScanSnapshot>; 4],
+    previous_timeouts: u64,
+    #[cfg(target_os = "linux")]
+    usage: Option<UsageMetrics>,
+}
+
+impl Telemetry {
+    fn new(base: &Url, instance: String) -> Result<Self> {
+        let endpoint = |signal| format!("{}/v1/{signal}", base.as_str().trim_end_matches('/'));
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(TIMEOUT)
+            .build()?;
+        let metric_exporter = opentelemetry_otlp::MetricExporter::builder()
+            .with_http()
+            .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+            .with_endpoint(endpoint("metrics"))
+            .with_http_client(client.clone())
+            .with_timeout(TIMEOUT)
+            .build()?;
+        let span_exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+            .with_endpoint(endpoint("traces"))
+            .with_http_client(client)
+            .with_timeout(TIMEOUT)
+            .build()?;
+        let revision = option_env!("BKPR_RESOURCE_BUILD_REVISION").unwrap_or("local");
+        let resource = Resource::builder_empty()
+            .with_service_name("bkprd")
+            .with_attributes([
+                KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
+                KeyValue::new("service.instance.id", instance.clone()),
+                KeyValue::new("daemon_id", instance),
+                KeyValue::new("bkpr.build.revision", revision),
+                KeyValue::new("bkpr.resource.telemetry.enabled", true),
+            ])
+            .build();
+        let metrics = SdkMeterProvider::builder()
+            .with_resource(resource.clone())
+            .with_reader(
+                PeriodicReader::builder(metric_exporter)
+                    .with_interval(INTERVAL)
+                    .build(),
+            )
+            .build();
+        let processor = BatchSpanProcessor::builder(span_exporter)
+            .with_batch_config(
+                BatchConfigBuilder::default()
+                    .with_max_queue_size(32)
+                    .build(),
+            )
+            .build();
+        let traces = SdkTracerProvider::builder()
+            .with_resource(resource)
+            .with_span_processor(processor)
+            .build();
+        let meter = metrics.meter("bkprd.resource");
+        Ok(Self {
+            _metrics: metrics,
+            traces,
+            scans: ScanMetrics::new(&meter),
+            collection_wall: meter
+                .f64_gauge("bkpr.telemetry.collect.duration")
+                .with_unit("s")
+                .build(),
+            previous_scans: [None; 4],
+            previous_timeouts: 0,
+            #[cfg(target_os = "linux")]
+            usage: UsageMetrics::new(&meter),
+        })
+    }
+
+    fn sample(&mut self) {
+        let start = Instant::now();
+        let mut span = self
+            .traces
+            .tracer("bkprd.resource")
+            .start("bkprd.resource.collect");
+        let mut attempts = 0;
+        let mut failures = 0;
+        for (now, before) in resource_telemetry::scans()
+            .into_iter()
+            .zip(&mut self.previous_scans)
+        {
+            let count = self.scans.observe(now, *before);
+            attempts += count;
+            failures += now.errors.saturating_sub(before.map_or(0, |v| v.errors));
+            *before = Some(now);
+        }
+        let timeouts = resource_telemetry::barrier_timeouts();
+        self.scans
+            .barrier_timeouts
+            .add(timeouts.saturating_sub(self.previous_timeouts), &[]);
+        self.previous_timeouts = timeouts;
+        span.set_attribute(KeyValue::new("bkpr.scans.attempts", attempts as i64));
+        span.set_attribute(KeyValue::new("bkpr.scans.failures", failures as i64));
+        #[cfg(target_os = "linux")]
+        if let Some(usage) = &mut self.usage {
+            usage.sample(&mut span);
+        }
+        self.collection_wall
+            .record(start.elapsed().as_secs_f64(), &[]);
+        span.end();
+    }
+}
+
+struct ScanMetrics {
+    attempts: Counter<u64>,
+    errors: Counter<u64>,
+    limit_hits: Counter<u64>,
+    wall: Counter<f64>,
+    max: Gauge<f64>,
+    entries: Gauge<u64>,
+    zombie_reads: Gauge<u64>,
+    daemon_child_zombie_reads: Gauge<u64>,
+    daemon_child_zombie_commands: Gauge<u64>,
+    barrier_timeouts: Counter<u64>,
+}
+
+impl ScanMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            attempts: meter.u64_counter("bkpr.process.scan.attempts").build(),
+            errors: meter.u64_counter("bkpr.process.scan.errors").build(),
+            limit_hits: meter.u64_counter("bkpr.process.scan.limit_hits").build(),
+            wall: meter
+                .f64_counter("bkpr.process.scan.wall")
+                .with_unit("s")
+                .build(),
+            max: meter
+                .f64_gauge("bkpr.process.scan.wall_max")
+                .with_unit("s")
+                .build(),
+            entries: meter.u64_gauge("bkpr.process.scan.entries").build(),
+            zombie_reads: meter
+                .u64_gauge("bkpr.process.scan.zombie_stat_reads")
+                .build(),
+            daemon_child_zombie_reads: meter
+                .u64_gauge("bkpr.process.scan.daemon_child_zombie_stat_reads")
+                .build(),
+            daemon_child_zombie_commands: meter
+                .u64_gauge("bkpr.process.scan.daemon_child_zombie_command_reads")
+                .build(),
+            barrier_timeouts: meter.u64_counter("bkpr.process.barrier.timeouts").build(),
+        }
+    }
+
+    fn observe(&self, now: ScanSnapshot, before: Option<ScanSnapshot>) -> u64 {
+        let kind = [KeyValue::new("scan.kind", now.kind)];
+        let attempts = now.count.saturating_sub(before.map_or(0, |v| v.count));
+        self.attempts.add(attempts, &kind);
+        self.errors.add(
+            now.errors.saturating_sub(before.map_or(0, |v| v.errors)),
+            &kind,
+        );
+        self.limit_hits.add(
+            now.limit_hits
+                .saturating_sub(before.map_or(0, |v| v.limit_hits)),
+            &kind,
+        );
+        let wall_us = now
+            .total_us
+            .saturating_sub(before.map_or(0, |v| v.total_us));
+        self.wall.add(wall_us as f64 / 1e6, &kind);
+        if attempts > 0 {
+            self.max.record(now.max_us as f64 / 1e6, &kind);
+        }
+        if let Some(entries) = now.entries {
+            self.entries.record(entries, &kind);
+        }
+        if let Some(reads) = now.zombie_reads {
+            self.zombie_reads.record(reads, &kind);
+        }
+        if let Some(reads) = now.daemon_child_zombie_reads {
+            self.daemon_child_zombie_reads.record(reads, &kind);
+        }
+        if let Some(commands) = now.daemon_child_zombie_commands {
+            for (command, reads) in ["git", "bwrap", "other"].into_iter().zip(commands) {
+                self.daemon_child_zombie_commands.record(
+                    reads,
+                    &[
+                        kind[0].clone(),
+                        KeyValue::new("process.command_class", command),
+                    ],
+                );
+            }
+        }
+        attempts
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct UsageMetrics {
+    sampler: super::resource_usage::Sampler,
+    process_cpu: Counter<f64>,
+    previous_cpu: [f64; 2],
+    resident: Gauge<u64>,
+    swap: Gauge<u64>,
+    threads: Gauge<u64>,
+    thread_cpu: Counter<f64>,
+    thread_cpu_observed: Gauge<u64>,
+    thread_read_pass: Gauge<u64>,
+    interval: Gauge<f64>,
+}
+
+#[cfg(target_os = "linux")]
+impl UsageMetrics {
+    fn new(meter: &Meter) -> Option<Self> {
+        Some(Self {
+            sampler: super::resource_usage::Sampler::new()?,
+            process_cpu: meter
+                .f64_counter("bkpr.daemon.cpu.time")
+                .with_unit("s")
+                .build(),
+            previous_cpu: [0.0; 2],
+            resident: meter
+                .u64_gauge("bkpr.daemon.memory.rss")
+                .with_unit("By")
+                .build(),
+            swap: meter
+                .u64_gauge("bkpr.daemon.memory.swap")
+                .with_unit("By")
+                .build(),
+            threads: meter.u64_gauge("bkpr.daemon.threads").build(),
+            thread_cpu: meter
+                .f64_counter("bkpr.daemon.thread.cpu.time")
+                .with_unit("s")
+                .build(),
+            thread_cpu_observed: meter.u64_gauge("bkpr.daemon.thread.cpu.observed").build(),
+            thread_read_pass: meter
+                .u64_gauge("bkpr.daemon.thread.stat_reads_complete")
+                .build(),
+            interval: meter
+                .f64_gauge("bkpr.daemon.sample.interval")
+                .with_unit("s")
+                .build(),
+        })
+    }
+
+    fn sample(&mut self, span: &mut impl Span) {
+        let Some(usage) = self.sampler.sample() else {
+            span.set_attribute(KeyValue::new("bkpr.procfs.sample.ok", false));
+            return;
+        };
+        let current = [usage.user_seconds, usage.system_seconds];
+        for ((now, before), mode) in current
+            .into_iter()
+            .zip(self.previous_cpu)
+            .zip(["user", "system"])
+        {
+            self.process_cpu
+                .add((now - before).max(0.0), &[KeyValue::new("cpu.mode", mode)]);
+        }
+        self.previous_cpu = current;
+        self.resident.record(usage.resident_bytes, &[]);
+        if let Some(swap) = usage.swap_bytes {
+            self.swap.record(swap, &[]);
+        }
+        self.threads.record(usage.thread_count, &[]);
+        self.thread_read_pass
+            .record(u64::from(usage.thread_cpu_complete), &[]);
+        span.set_attribute(KeyValue::new(
+            "bkpr.daemon.threads",
+            usage.thread_count as i64,
+        ));
+        span.set_attribute(KeyValue::new(
+            "bkpr.daemon.rss_bytes",
+            usage.resident_bytes as i64,
+        ));
+        if let Some(interval) = usage.sample_interval_seconds {
+            self.interval.record(interval, &[]);
+        }
+        for (role, cpu) in usage.thread_cpu {
+            let role = KeyValue::new("thread.role", role);
+            self.thread_cpu_observed
+                .record(cpu.threads_observed, std::slice::from_ref(&role));
+            for (seconds, mode) in [(cpu.user_seconds, "user"), (cpu.system_seconds, "system")] {
+                self.thread_cpu
+                    .add(seconds, &[role.clone(), KeyValue::new("cpu.mode", mode)]);
+            }
+        }
+    }
+}

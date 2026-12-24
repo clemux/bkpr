@@ -8,11 +8,30 @@ license.workspace = true
 name = "bkprd"
 path = "src/main.rs"
 
+[features]
+resource-telemetry = [
+    "bkpr-core/resource-telemetry",
+    "dep:libc",
+    "dep:opentelemetry",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry_sdk",
+    "dep:reqwest",
+    "dep:url",
+]
+
 [dependencies]
 anyhow.workspace = true
 bkpr-core = { path = "../bkpr-core" }
 bkpr-protocol = { path = "../bkpr-protocol" }
 clap = { version = "4", features = ["derive"] }
+opentelemetry = { version = "0.32", default-features = false, features = ["metrics", "trace"], optional = true }
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "reqwest-blocking-client", "metrics", "trace"], optional = true }
+opentelemetry_sdk = { version = "0.32", default-features = false, features = ["metrics", "trace"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["blocking"], optional = true }
+url = { version = "2", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -9,6 +9,11 @@ use bkpr_protocol::{PaneSpawnSpec, Size, SpawnDefaults};
 use clap::Parser;
 use std::path::PathBuf;
 
+#[cfg(feature = "resource-telemetry")]
+mod resource_telemetry;
+#[cfg(all(feature = "resource-telemetry", target_os = "linux"))]
+mod resource_usage;
+
 /// Own panes independently of connected clients. Only metadata/layout is persisted.
 #[derive(Debug, Parser)]
 #[command(name = "bkprd", version)]
@@ -181,6 +186,8 @@ fn run(cli: Cli) -> Result<()> {
         }
     };
     diagnostics::record("daemon.start", None, "success");
+    #[cfg(feature = "resource-telemetry")]
+    let _telemetry = resource_telemetry::start(&state_root, &host.info().daemon_id);
     let result = match selected.zip(startup) {
         Some((name, (defaults, initial))) => host.serve_initial(name, defaults, initial),
         None => host.serve(),

@@ -15,6 +15,7 @@ objc2-LICENSE-MIT.txt https://raw.githubusercontent.com/madsmtm/objc2/ee9a7ada21
 objc2-LICENSE.md https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md
 objc2-historical-LICENSE.txt https://raw.githubusercontent.com/madsmtm/objc2/757cd841d0293341dbefd9b99d7548dec244ffde/LICENSE.txt (the grant of the original author, removed upstream by cfb199226661ec6e4939fcd7cd7531b3c5453076)
 opencode-LICENSE https://raw.githubusercontent.com/anomalyco/opencode/2c1ecf7ecb26da7f02de8993a211f57bd636bb97/LICENSE
+opentelemetry-rust-LICENSE https://raw.githubusercontent.com/open-telemetry/opentelemetry-rust/ec289cb3c6f8260951699c51df968560943c1451/LICENSE (identical for opentelemetry_sdk at https://raw.githubusercontent.com/open-telemetry/opentelemetry-rust/284a37d93b3856e1975c2807ba3af1421ebd9b52/LICENSE)
 russh-LICENSE.txt https://raw.githubusercontent.com/warp-tech/russh/4977b1afba8802137ac93f3e2c8bf916c35f437c/LICENSE.txt
 rust-skia-LICENSE https://raw.githubusercontent.com/rust-skia/rust-skia/30669978c3f39a73e8a7ac74eead8d414eb1891d/LICENSE
 sec1_decode-MIT.txt Written for Bkpr: neither the crate nor its repository has a license file. Cargo.toml declares Apache-2.0 OR MIT; MIT is selected.

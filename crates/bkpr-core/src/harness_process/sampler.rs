@@ -1,5 +1,7 @@
 //! One bounded OS process-table reader for all panes and lifecycle observers.
 use super::*;
+#[cfg(feature = "resource-telemetry")]
+use crate::resource_telemetry::{self, ScanKind};
 use std::{
     sync::{Arc, Condvar, LazyLock, Mutex},
     thread,
@@ -86,6 +88,8 @@ pub(crate) fn fresh_snapshot() -> Result<Arc<Table>> {
         })
         .unwrap();
     if result.timed_out() || state.completed < target {
+        #[cfg(feature = "resource-telemetry")]
+        resource_telemetry::barrier_timeout();
         bail!("process sampler did not complete lifecycle barrier");
     }
     published(&state)
@@ -109,6 +113,15 @@ fn sample(sampler: Arc<Sampler>) {
         // All procfs/libproc work happens outside the publication mutex.
         #[cfg(target_os = "linux")]
         let result = if periodic {
+            #[cfg(feature = "resource-telemetry")]
+            let owned = resource_telemetry::scan(
+                ScanKind::OwnershipScoped,
+                crate::process_tree::sample_owned,
+            )
+            .or_else(|_| {
+                resource_telemetry::scan(ScanKind::OwnershipFallback, super::platform::snapshot)
+            });
+            #[cfg(not(feature = "resource-telemetry"))]
             let owned =
                 crate::process_tree::sample_owned().or_else(|_| super::platform::snapshot());
             if let Ok(table) = &owned {
@@ -116,10 +129,10 @@ fn sample(sampler: Arc<Sampler>) {
             }
             None
         } else {
-            Some(super::platform::snapshot())
+            Some(lifecycle_snapshot())
         };
         #[cfg(not(target_os = "linux"))]
-        let result = Some(super::platform::snapshot());
+        let result = Some(lifecycle_snapshot());
         #[cfg(target_os = "linux")]
         if let Some(Ok(table)) = &result {
             crate::process_tree::observe_sample(table);
@@ -146,6 +159,13 @@ fn sample(sampler: Arc<Sampler>) {
             })
             .unwrap();
     }
+}
+
+fn lifecycle_snapshot() -> Result<Table> {
+    #[cfg(feature = "resource-telemetry")]
+    return resource_telemetry::scan(ScanKind::LifecycleFull, super::platform::snapshot);
+    #[cfg(not(feature = "resource-telemetry"))]
+    super::platform::snapshot()
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -16,12 +16,17 @@
   cargo-about,
   python3,
   libghostty-vt,
+  resourceTelemetryRevision ? null,
 }:
 stdenvNoCC.mkDerivation (
   finalAttrs:
   let
     rustc = rustPlatform.rust.rustc;
     unwrappedRustc = rustc.unwrapped or rustc;
+    telemetryFlags = lib.optionals (resourceTelemetryRevision != null) [
+      "--features"
+      "bkpr-server/resource-telemetry"
+    ];
     # Copied from the compiler that links its standard library into the binaries.
     rustDocs = lib.getOutput "doc" unwrappedRustc;
     buildOnlyDependencies = [
@@ -111,13 +116,16 @@ stdenvNoCC.mkDerivation (
         "--remap-path-prefix=${libghostty-vt}=/ghostty-sdk"
       ];
       disallowedReferences = buildOnlyDependencies;
+      env = lib.optionalAttrs (resourceTelemetryRevision != null) {
+        BKPR_RESOURCE_BUILD_REVISION = resourceTelemetryRevision;
+      };
       cargoBuildFlags = [
         "-p"
         "bkpr"
         "-p"
         "bkpr-server"
         "--bins"
-      ];
+      ] ++ telemetryFlags;
       preBuild = ''
         if [ "$NIX_BUILD_CORES" -gt 8 ] || [ "$NIX_BUILD_CORES" -le 0 ]; then
           export NIX_BUILD_CORES=8
@@ -151,6 +159,7 @@ stdenvNoCC.mkDerivation (
           if [ -d licenses ]; then
             rust_notice=$(find ${rustDocs}/share/doc -maxdepth 2 -name COPYRIGHT-library.html -print -quit)
             python3 licenses/collect.py --output-name native \
+              ${lib.escapeShellArgs telemetryFlags} \
               --target ${stdenvNoCC.hostPlatform.rust.rustcTarget} \
               --manifest crates/bkpr/Cargo.toml --manifest crates/bkpr-server/Cargo.toml \
               --root rust="$(dirname "$rust_notice")" \

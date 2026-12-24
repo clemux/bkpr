@@ -24,6 +24,7 @@ use opentelemetry_sdk::{
     trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider},
 };
 use std::{
+    io::{self, Write},
     path::Path,
     sync::{
         Arc,
@@ -38,7 +39,11 @@ use url::Url;
 const INTERVAL: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Stops the endpoint watcher and exporter independently of host shutdown.
+fn report(message: &str) {
+    let _ = writeln!(io::stderr(), "bkprd: {message}");
+}
+
+/// Stops the endpoint poller and exporter independently of host shutdown.
 pub(super) struct Worker {
     signals: Arc<Signals>,
     wake: SyncSender<()>,
@@ -47,7 +52,6 @@ pub(super) struct Worker {
 #[derive(Default)]
 struct Signals {
     stopping: AtomicBool,
-    watch_lost: AtomicBool,
 }
 
 impl Drop for Worker {
@@ -68,10 +72,10 @@ pub(super) fn start(root: &Path, instance: &str, fixture: bool) -> Option<Worker
     let signals = worker.signals.clone();
     if thread::Builder::new()
         .name("bkpr-telemetry".into())
-        .spawn(move || supervise(&root, &instance, fixture, signals, wake, events))
+        .spawn(move || supervise(&root, &instance, fixture, signals, events))
         .is_err()
     {
-        eprintln!("bkprd: could not start the resource telemetry worker");
+        report("could not start the resource telemetry worker");
         return None;
     }
     Some(worker)
@@ -82,49 +86,16 @@ fn supervise(
     instance: &str,
     fixture: bool,
     signals: Arc<Signals>,
-    wake: SyncSender<()>,
     events: Receiver<()>,
 ) {
     let fixture = fixture || config::is_sandbox(root);
-    let mut watcher = None;
-    let mut retry_watch_at = Instant::now();
+    let mut next_config_poll = Instant::now();
     let mut next_sample = Instant::now();
     let mut active: Option<(Url, Telemetry)> = None;
-    let mut reload = false;
-    let mut reported_watch_error = false;
     let mut reported_config_error = false;
     while !signals.stopping.load(Ordering::Acquire) {
-        if signals.watch_lost.swap(false, Ordering::AcqRel) {
-            active = None;
-            watcher = None;
-            retry_watch_at = Instant::now();
-        }
-        if watcher.is_none() && Instant::now() >= retry_watch_at {
-            let signals = signals.clone();
-            let wake = wake.clone();
-            match config::watch(root, move |change| {
-                if change == config::Change::WatchLost {
-                    signals.watch_lost.store(true, Ordering::Release);
-                }
-                let _ = wake.try_send(());
-            }) {
-                Ok(new_watcher) => {
-                    watcher = Some(new_watcher);
-                    reload = true;
-                    reported_watch_error = false;
-                }
-                Err(_) => {
-                    if !reported_watch_error {
-                        diagnostics::record("telemetry.endpoint", None, "watch_unavailable");
-                        eprintln!("bkprd: could not watch the resource telemetry endpoint file");
-                        reported_watch_error = true;
-                    }
-                    retry_watch_at = Instant::now() + INTERVAL;
-                }
-            }
-        }
-        if reload && watcher.is_some() {
-            reload = false;
+        if Instant::now() >= next_config_poll {
+            next_config_poll = Instant::now() + INTERVAL;
             let endpoint = match config::read_endpoint(root) {
                 Ok(endpoint) => {
                     reported_config_error = false;
@@ -133,7 +104,7 @@ fn supervise(
                 Err(_) => {
                     if !reported_config_error {
                         diagnostics::record("telemetry.endpoint", None, "rejected");
-                        eprintln!("bkprd: resource telemetry endpoint file rejected");
+                        report("resource telemetry endpoint file rejected");
                         reported_config_error = true;
                     }
                     None
@@ -148,11 +119,11 @@ fn supervise(
                             active = Some((endpoint, telemetry));
                             next_sample = Instant::now();
                             diagnostics::record("telemetry.endpoint", None, "enabled");
-                            eprintln!("bkprd: resource telemetry enabled");
+                            report("resource telemetry enabled");
                         }
                         Err(_) => {
                             diagnostics::record("telemetry.endpoint", None, "export_unavailable");
-                            eprintln!("bkprd: could not initialize resource telemetry");
+                            report("could not initialize resource telemetry");
                         }
                     }
                 }
@@ -165,11 +136,9 @@ fn supervise(
             next_sample = Instant::now() + INTERVAL;
         }
         let deadline = if active.is_some() {
-            Some(next_sample)
-        } else if watcher.is_none() {
-            Some(retry_watch_at)
+            Some(next_sample.min(next_config_poll))
         } else {
-            None
+            Some(next_config_poll)
         };
         let wake_result = if let Some(deadline) = deadline {
             events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -177,7 +146,7 @@ fn supervise(
             events.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match wake_result {
-            Ok(()) => reload = true,
+            Ok(()) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -224,11 +193,7 @@ impl Telemetry {
             );
         }
         let endpoint = |signal| format!("{}/v1/{signal}", base.as_str().trim_end_matches('/'));
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(TIMEOUT)
-            .build()?;
+        let client = exporter::Http::new(TIMEOUT)?;
         let metric_exporter = opentelemetry_otlp::MetricExporter::builder()
             .with_http()
             .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
@@ -591,7 +556,7 @@ impl Drop for Telemetry {
         let _ = self.metrics.shutdown_with_timeout(TIMEOUT);
         let _ = self.traces.shutdown_with_timeout(TIMEOUT);
         diagnostics::record("telemetry.endpoint", None, "disabled");
-        eprintln!("bkprd: resource telemetry disabled");
+        report("resource telemetry disabled");
     }
 }
 
@@ -794,6 +759,7 @@ struct UsageMetrics {
     threads: Gauge<u64>,
     thread_cpu: Counter<f64>,
     thread_cpu_observed: Gauge<u64>,
+    previous_thread_roles: std::collections::HashSet<&'static str>,
     thread_read_pass: Gauge<u64>,
     interval: Gauge<f64>,
 }
@@ -822,6 +788,7 @@ impl UsageMetrics {
                 .with_unit("s")
                 .build(),
             thread_cpu_observed: meter.u64_gauge("bkpr.daemon.thread.cpu.observed").build(),
+            previous_thread_roles: std::collections::HashSet::new(),
             thread_read_pass: meter
                 .u64_gauge("bkpr.daemon.thread.stat_reads_complete")
                 .build(),
@@ -862,6 +829,14 @@ impl UsageMetrics {
         if let Some(interval) = usage.sample_interval_seconds {
             self.interval.record(interval, &[]);
         }
+        for role in self.previous_thread_roles.drain() {
+            if !usage.thread_cpu.contains_key(role) {
+                self.thread_cpu_observed
+                    .record(0, &[KeyValue::new("thread.role", role)]);
+            }
+        }
+        self.previous_thread_roles
+            .extend(usage.thread_cpu.keys().copied());
         for (role, cpu) in usage.thread_cpu {
             let role = KeyValue::new("thread.role", role);
             self.thread_cpu_observed

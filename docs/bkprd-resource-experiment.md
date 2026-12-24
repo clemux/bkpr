@@ -6,18 +6,19 @@ Ordinary Cargo builds and standalone Nix packaging omit the exporter unless it
 is selected explicitly.
 
 Telemetry is off unless a regular file named `resource-telemetry-endpoint`
-exists under the host daemon's state root. Write one HTTP base URL for a trusted
-local collector, such as `http://127.0.0.1:14318`. The worker sends OTLP
-protobuf to `/v1/metrics` and `/v1/traces`. Use a collector for authentication
-and onward delivery. The worker watches the state directory and rereads the
-file when it changes. Replace it atomically to change destinations. A missing
-or invalid file switches off metrics and traces. Use a private sandbox for
-on/off comparisons.
+exists under the host daemon's state root. Write one HTTP base URL with a numeric
+loopback address, such as `http://127.0.0.1:14318` or `http://[::1]:14318`. The
+worker sends OTLP protobuf to `/v1/metrics` and `/v1/traces`. Use a collector for
+authentication and onward delivery. The worker checks the file at startup and
+every five seconds. Replace it atomically to change destinations. A missing or
+invalid file switches off metrics and traces. Use a private sandbox for on/off
+comparisons.
 
 The exporter uses the maintained OpenTelemetry Rust SDK with OTLP/HTTP. A
 blocking HTTP client on exporter threads reuses one connection pool, has a
-two-second request deadline, and ignores proxy settings and redirects. A
-periodic metric reader aggregates data in memory and the trace batch queue
+two-second request deadline, rejects replies larger than 64 KiB, and ignores
+proxy settings and redirects. A periodic metric reader aggregates data in
+memory and the trace batch queue
 holds at most 32 spans. The branch does not add a retry queue or send data
 through the local diagnostic log. Each destination has its own counters,
 providers and queues. Retiring a destination closes its export gate before
@@ -26,8 +27,7 @@ deadline. New destinations start with fresh counters.
 
 The feature adds `arc-swap` 1.9.3 (Apache-2.0 or MIT) to publish each active
 counter set atomically. Its lock-free readers keep the timed request and PTY
-paths independent of endpoint changes. Existing `notify` 8.2 watches the
-directory and coalesces changes before the worker rereads the file.
+paths independent of endpoint changes.
 
 The resource identifies `bkprd` by `daemon_id`, `service.instance.id` and
 `bkpr.build.revision`. Daemons started by `just sandbox` or with an explicit
@@ -48,7 +48,8 @@ state changes without the URL. Every five seconds the worker samples:
   and discovery-scoped scans. Sum of scan wall time and attempts give mean scan
   cost over any chosen interval. The longest scan since start is exported as
   `wall_max`. The longest since the previous metric collection is
-  `wall_interval_max`. `cpu` sums scanning-thread CPU seconds, and
+  `wall_interval_max`. A failed export can lose that interval's maximum.
+  `cpu` sums scanning-thread CPU seconds, and
   `cpu_samples` counts scans with a CPU measurement. The latest successful
   scan's result has its entry count and
   zombie stat reads. A repeated kernel stat read can count the same PID twice.

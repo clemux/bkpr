@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, ensure};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -7,7 +6,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
-use url::Url;
+use url::{Host, Url};
 
 pub(super) const FILE_NAME: &str = "resource-telemetry-endpoint";
 
@@ -18,47 +17,6 @@ pub(super) fn is_sandbox(root: &Path) -> bool {
     root == runtime.join("state-home/bkpr")
         && fs::symlink_metadata(runtime.join(".sandbox-name"))
             .is_ok_and(|metadata| metadata.is_file())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Change {
-    Reload,
-    WatchLost,
-}
-
-fn relevant(root: &Path, path: &Path, event: Event) -> Option<Change> {
-    if event.paths.iter().any(|entry| entry == root)
-        && matches!(
-            event.kind,
-            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-        )
-    {
-        return Some(Change::WatchLost);
-    }
-    (event.need_rescan()
-        || (!matches!(event.kind, EventKind::Access(_))
-            && (event.paths.is_empty() || event.paths.iter().any(|entry| entry == path))))
-    .then_some(Change::Reload)
-}
-
-pub(super) fn watch(
-    root: &Path,
-    mut changed: impl FnMut(Change) + Send + 'static,
-) -> notify::Result<RecommendedWatcher> {
-    let directory = root.canonicalize().map_err(notify::Error::io)?;
-    let observed = directory.clone();
-    let path = directory.join(FILE_NAME);
-    let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
-        let signal = match result {
-            Ok(event) => relevant(&observed, &path, event),
-            Err(_) => Some(Change::WatchLost),
-        };
-        if let Some(signal) = signal {
-            changed(signal);
-        }
-    })?;
-    watcher.watch(&directory, RecursiveMode::NonRecursive)?;
-    Ok(watcher)
 }
 
 pub(super) fn read_endpoint(root: &Path) -> Result<Option<Url>> {
@@ -82,7 +40,11 @@ pub(super) fn read_endpoint(root: &Path) -> Result<Option<Url>> {
         Url::parse(config.trim()).map_err(|_| anyhow::anyhow!("invalid OTLP base URL"))?;
     ensure!(
         endpoint.scheme() == "http"
-            && endpoint.host_str().is_some()
+            && endpoint.host().is_some_and(|host| match host {
+                Host::Ipv4(address) => address.is_loopback(),
+                Host::Ipv6(address) => address.is_loopback(),
+                Host::Domain(_) => false,
+            })
             && endpoint.username().is_empty()
             && endpoint.password().is_none()
             && endpoint.query().is_none()
@@ -104,7 +66,7 @@ mod tests {
         let path = root.join(FILE_NAME);
         assert!(read_endpoint(root).unwrap().is_none());
         let target = root.join("elsewhere");
-        fs::write(&target, b"http://localhost:14318\n").unwrap();
+        fs::write(&target, b"http://127.0.0.1:14318\n").unwrap();
         symlink(&target, &path).unwrap();
         assert!(read_endpoint(root).is_err());
         fs::remove_file(&path).unwrap();
@@ -113,7 +75,33 @@ mod tests {
         fs::rename(target, &path).unwrap();
         assert_eq!(
             read_endpoint(root).unwrap().unwrap().as_str(),
-            "http://localhost:14318/"
+            "http://127.0.0.1:14318/"
         );
+    }
+
+    #[test]
+    fn accepts_loopback_ipv4_and_ipv6_but_never_dns_names_or_remote_addresses() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join(FILE_NAME);
+        for endpoint in ["http://127.0.0.1:14318", "http://[::1]:14318"] {
+            fs::write(&path, endpoint).unwrap();
+            assert_eq!(
+                read_endpoint(root).unwrap().unwrap().as_str(),
+                format!("{endpoint}/")
+            );
+        }
+        for endpoint in [
+            "http://localhost:14318",
+            "http://10.0.0.1:14318",
+            "http://[::2]:14318",
+            "http://192.0.2.1:14318",
+        ] {
+            fs::write(&path, endpoint).unwrap();
+            assert!(
+                read_endpoint(root).is_err(),
+                "accepted non-loopback endpoint {endpoint}"
+            );
+        }
     }
 }

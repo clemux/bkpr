@@ -596,6 +596,8 @@ fn codex_spinner_moves_in_the_live_title_without_rewriting_the_recovery_record()
             IFS= read -r gate <&3
             printf "\033]0;⠙ Agent heading\007"
             IFS= read -r gate <&3
+            printf "\033]0;Agent heading\007"
+            IFS= read -r gate <&3
             printf "\033]0;⠙ Different heading\007"
             IFS= read -r hold <&3
         '
@@ -605,6 +607,17 @@ fn codex_spinner_moves_in_the_live_title_without_rewriting_the_recovery_record()
     wait_recovery_title_fixture(&fixture, &id, "Codex fixture ready");
     bind_native(registry, &grant, &peer, "codex-title-fixture").unwrap();
     let record = fixture._root.path().join("registry.json");
+    {
+        let _transaction = registry.inner.transaction.lock().unwrap();
+        let mut next = registry.inner.state.lock().unwrap().record.clone();
+        next.recovery_titles
+            .insert(id.clone(), "⠋ Agent heading".into());
+        crate::registry::commit(&registry.inner, next, |_| {}).unwrap();
+    }
+    assert_eq!(
+        registry.recovery_candidates().unwrap()[0].title,
+        "Agent heading"
+    );
     let mut gate = fs::OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -616,6 +629,13 @@ fn codex_spinner_moves_in_the_live_title_without_rewriting_the_recovery_record()
     wait_recovery_title_fixture(&fixture, &id, "⠋ Agent heading");
     registry.flush_directories().unwrap();
     let saved = fs::read(&record).unwrap();
+    assert_eq!(
+        read_record(fixture._root.path())
+            .unwrap()
+            .unwrap()
+            .recovery_titles[&id],
+        "Agent heading"
+    );
 
     advance();
     wait_recovery_title_fixture(&fixture, &id, "⠙ Agent heading");
@@ -623,14 +643,28 @@ fn codex_spinner_moves_in_the_live_title_without_rewriting_the_recovery_record()
     assert_eq!(fs::read(&record).unwrap(), saved);
     assert_eq!(
         registry.recovery_candidates().unwrap()[0].title,
-        "⠋ Agent heading"
+        "Agent heading"
+    );
+
+    advance();
+    wait_recovery_title_fixture(&fixture, &id, "Agent heading");
+    registry.flush_directories().unwrap();
+    let restored = read_record(fixture._root.path()).unwrap().unwrap();
+    assert_eq!(restored.recovery_titles[&id], "Agent heading");
+    assert_eq!(
+        registry.recovery_candidates().unwrap()[0].title,
+        "Agent heading"
     );
 
     advance();
     wait_recovery_title_fixture(&fixture, &id, "⠙ Different heading");
     registry.flush_directories().unwrap();
     let restored = read_record(fixture._root.path()).unwrap().unwrap();
-    assert_eq!(restored.recovery_titles[&id], "⠙ Different heading");
+    assert_eq!(restored.recovery_titles[&id], "Different heading");
+    assert_eq!(
+        registry.recovery_candidates().unwrap()[0].title,
+        "Different heading"
+    );
 }
 
 #[test]

@@ -11,9 +11,10 @@ path = "src/main.rs"
 [features]
 resource-telemetry = [
     "bkpr-core/resource-telemetry",
+    "dep:async-trait",
     "dep:libc",
-    "dep:notify",
     "dep:opentelemetry",
+    "dep:opentelemetry-http",
     "dep:opentelemetry-otlp",
     "dep:opentelemetry_sdk",
     "dep:reqwest",
@@ -22,12 +23,13 @@ resource-telemetry = [
 
 [dependencies]
 anyhow.workspace = true
+async-trait = { version = "0.1", optional = true }
 bkpr-core = { path = "../bkpr-core" }
 bkpr-protocol = { path = "../bkpr-protocol" }
 clap = { version = "4", features = ["derive"] }
 libc = { version = "0.2", optional = true }
-notify = { version = "8.2", optional = true }
 opentelemetry = { version = "0.32", default-features = false, features = ["metrics", "trace"], optional = true }
+opentelemetry-http = { version = "0.32", optional = true }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "reqwest-blocking-client", "metrics", "trace"], optional = true }
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["metrics", "trace"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["blocking"], optional = true }

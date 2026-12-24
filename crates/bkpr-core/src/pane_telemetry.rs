@@ -13,7 +13,7 @@ mod linux {
     use crate::diagnostics::OpaqueId;
     use std::{
         collections::HashMap,
-        sync::{Arc, LazyLock, Mutex},
+        sync::{Arc, LazyLock, Mutex, PoisonError},
     };
 
     static THREADS: LazyLock<Mutex<HashMap<u32, Arc<PaneThread>>>> =
@@ -34,7 +34,10 @@ mod linux {
 
     /// Snapshot of currently registered threads keyed by Linux thread ID.
     pub fn threads() -> HashMap<u32, Arc<PaneThread>> {
-        THREADS.lock().unwrap().clone()
+        THREADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Removes the registration when its worker returns.
@@ -42,7 +45,10 @@ mod linux {
 
     impl Drop for Registration {
         fn drop(&mut self) {
-            THREADS.lock().unwrap().remove(&self.0);
+            THREADS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
         }
     }
 
@@ -52,7 +58,7 @@ mod linux {
         let tid = unsafe { libc::gettid() } as u32;
         THREADS
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(tid, Arc::new(PaneThread { pane_id }));
         Some(Registration(tid))
     }

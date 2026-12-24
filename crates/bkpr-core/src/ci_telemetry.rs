@@ -14,7 +14,11 @@ pub(crate) enum Cause {
 #[cfg(feature = "resource-telemetry")]
 mod counters {
     use super::Cause;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use crate::resource_telemetry::{self, Measurements};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    };
 
     const CAUSES: [&str; 5] = [
         "unattributed",
@@ -24,10 +28,14 @@ mod counters {
         "foreground_cwd",
     ];
 
-    static PASSES: [AtomicU64; CAUSES.len()] = [const { AtomicU64::new(0) }; CAUSES.len()];
-    static EQUIVALENT: [AtomicU64; CAUSES.len()] = [const { AtomicU64::new(0) }; CAUSES.len()];
+    #[derive(Default)]
+    pub(crate) struct DiscoveryCounters {
+        passes: [AtomicU64; CAUSES.len()],
+        equivalent: [AtomicU64; CAUSES.len()],
+    }
 
     pub(crate) struct Discovery {
+        measurements: Arc<Measurements>,
         cause: Cause,
         equivalent: bool,
     }
@@ -42,14 +50,15 @@ mod counters {
         fn drop(&mut self) {
             let category = self.cause as usize;
             if self.equivalent {
-                EQUIVALENT[category].fetch_add(1, Relaxed);
+                self.measurements.ci.equivalent[category].fetch_add(1, Relaxed);
             }
-            PASSES[category].fetch_add(1, Relaxed);
+            self.measurements.ci.passes[category].fetch_add(1, Relaxed);
         }
     }
 
     pub(crate) fn observe(cause: Cause) -> Option<Discovery> {
-        crate::resource_telemetry::enabled().then_some(Discovery {
+        Some(Discovery {
+            measurements: resource_telemetry::active()?,
             cause,
             equivalent: false,
         })
@@ -65,24 +74,25 @@ mod counters {
         pub equivalent: u64,
     }
 
-    /// Current observations grouped by the last metadata epoch change.
-    pub fn snapshots() -> impl Iterator<Item = DiscoverySnapshot> {
-        CAUSES
-            .into_iter()
-            .enumerate()
-            .map(|(i, cause)| {
-                let passes = PASSES[i].load(Relaxed);
-                DiscoverySnapshot {
-                    cause,
-                    passes,
-                    equivalent: EQUIVALENT[i].load(Relaxed).min(passes),
-                }
-            })
-            .filter(|sample| sample.passes > 0)
+    impl DiscoveryCounters {
+        pub(crate) fn snapshots(&self) -> impl Iterator<Item = DiscoverySnapshot> + '_ {
+            CAUSES
+                .into_iter()
+                .enumerate()
+                .map(move |(i, cause)| {
+                    let passes = self.passes[i].load(Relaxed);
+                    DiscoverySnapshot {
+                        cause,
+                        passes,
+                        equivalent: self.equivalent[i].load(Relaxed).min(passes),
+                    }
+                })
+                .filter(|sample| sample.passes > 0)
+        }
     }
 }
 
 #[cfg(feature = "resource-telemetry")]
-pub(crate) use counters::observe;
+pub use counters::DiscoverySnapshot;
 #[cfg(feature = "resource-telemetry")]
-pub use counters::{DiscoverySnapshot, snapshots};
+pub(crate) use counters::{DiscoveryCounters, observe};

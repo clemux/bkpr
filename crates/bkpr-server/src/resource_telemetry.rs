@@ -1,13 +1,16 @@
 //! Optional OTLP export for the local daemon resource experiment.
 
-use anyhow::{Context, Result, ensure};
+mod config;
+mod exporter;
+
+use anyhow::{Result, ensure};
 use bkpr_core::{
-    ci_telemetry::{self, DiscoverySnapshot},
-    pane_telemetry,
-    request_telemetry::{self, TimingSnapshot},
-    resource_telemetry::{self, ScanSnapshot},
-    save_telemetry::{self, SaveSnapshot},
-    spawn_telemetry::{self, SpawnSnapshot},
+    ci_telemetry::DiscoverySnapshot,
+    diagnostics,
+    request_telemetry::TimingSnapshot,
+    resource_telemetry::{self, Measurements, ScanSnapshot},
+    save_telemetry::SaveSnapshot,
+    spawn_telemetry::SpawnSnapshot,
 };
 use opentelemetry::{
     KeyValue,
@@ -21,94 +24,173 @@ use opentelemetry_sdk::{
     trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider},
 };
 use std::{
-    fs::{self, File},
-    io::Read,
     path::Path,
-    sync::mpsc::{self, RecvTimeoutError, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    },
     thread,
     time::{Duration, Instant},
 };
 use url::Url;
 
-const CONFIG_NAME: &str = "resource-telemetry-endpoint";
 const INTERVAL: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(super) fn start(root: &Path, instance: &str) -> Option<Sender<()>> {
-    match start_worker(root, instance) {
-        Ok(worker) => worker,
-        Err(error) => {
-            eprintln!("bkprd: resource telemetry disabled: {error:#}");
-            None
-        }
+/// Stops the endpoint watcher and exporter independently of host shutdown.
+pub(super) struct Worker {
+    signals: Arc<Signals>,
+    wake: SyncSender<()>,
+}
+
+#[derive(Default)]
+struct Signals {
+    stopping: AtomicBool,
+    watch_lost: AtomicBool,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.signals.stopping.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
     }
 }
 
-fn start_worker(root: &Path, instance: &str) -> Result<Option<Sender<()>>> {
-    let path = root.join(CONFIG_NAME);
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) => ensure!(metadata.is_file(), "{CONFIG_NAME} must be a regular file"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("checking resource telemetry configuration"),
-    }
-    let file = File::open(path).context("opening resource telemetry configuration")?;
-    let mut config = String::new();
-    file.take(1025).read_to_string(&mut config)?;
-    ensure!(config.len() <= 1024, "{CONFIG_NAME} exceeds 1024 bytes");
-    let endpoint =
-        Url::parse(config.trim()).map_err(|_| anyhow::anyhow!("invalid OTLP base URL"))?;
-    ensure!(
-        endpoint.scheme() == "http"
-            && endpoint.host_str().is_some()
-            && endpoint.username().is_empty()
-            && endpoint.password().is_none()
-            && endpoint.query().is_none()
-            && endpoint.fragment().is_none(),
-        "{CONFIG_NAME} must contain a credential-free HTTP base URL"
-    );
-    // The pinned OTLP exporter merges headers from the environment, even with
-    // an explicit destination. Do not send headers intended for another service.
-    for name in [
-        "OTEL_EXPORTER_OTLP_HEADERS",
-        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-    ] {
-        ensure!(
-            std::env::var_os(name).is_none_or(|value| value.is_empty()),
-            "ambient {name} is incompatible with {CONFIG_NAME}"
-        );
-    }
-    let (stop, receiver) = mpsc::channel();
+pub(super) fn start(root: &Path, instance: &str, fixture: bool) -> Option<Worker> {
+    let (wake, events) = mpsc::sync_channel(1);
+    let worker = Worker {
+        signals: Arc::new(Signals::default()),
+        wake: wake.clone(),
+    };
+    let root = root.to_path_buf();
     let instance = instance.to_owned();
-    thread::Builder::new()
+    let signals = worker.signals.clone();
+    if thread::Builder::new()
         .name("bkpr-telemetry".into())
-        .spawn(move || {
-            let telemetry = match Telemetry::new(&endpoint, instance) {
-                Ok(telemetry) => telemetry,
-                Err(_) => {
-                    eprintln!("bkprd: could not initialize resource telemetry exporter");
-                    return;
+        .spawn(move || supervise(&root, &instance, fixture, signals, wake, events))
+        .is_err()
+    {
+        eprintln!("bkprd: could not start the resource telemetry worker");
+        return None;
+    }
+    Some(worker)
+}
+
+fn supervise(
+    root: &Path,
+    instance: &str,
+    fixture: bool,
+    signals: Arc<Signals>,
+    wake: SyncSender<()>,
+    events: Receiver<()>,
+) {
+    let fixture = fixture || config::is_sandbox(root);
+    let mut watcher = None;
+    let mut retry_watch_at = Instant::now();
+    let mut next_sample = Instant::now();
+    let mut active: Option<(Url, Telemetry)> = None;
+    let mut reload = false;
+    let mut reported_watch_error = false;
+    let mut reported_config_error = false;
+    while !signals.stopping.load(Ordering::Acquire) {
+        if signals.watch_lost.swap(false, Ordering::AcqRel) {
+            active = None;
+            watcher = None;
+            retry_watch_at = Instant::now();
+        }
+        if watcher.is_none() && Instant::now() >= retry_watch_at {
+            let signals = signals.clone();
+            let wake = wake.clone();
+            match config::watch(root, move |change| {
+                if change == config::Change::WatchLost {
+                    signals.watch_lost.store(true, Ordering::Release);
                 }
-            };
-            resource_telemetry::enable();
-            eprintln!("bkprd: resource telemetry enabled");
-            let mut telemetry = telemetry;
-            loop {
-                telemetry.sample();
-                if receiver.recv_timeout(INTERVAL) != Err(RecvTimeoutError::Timeout) {
-                    break;
+                let _ = wake.try_send(());
+            }) {
+                Ok(new_watcher) => {
+                    watcher = Some(new_watcher);
+                    reload = true;
+                    reported_watch_error = false;
+                }
+                Err(_) => {
+                    if !reported_watch_error {
+                        diagnostics::record("telemetry.endpoint", None, "watch_unavailable");
+                        eprintln!("bkprd: could not watch the resource telemetry endpoint file");
+                        reported_watch_error = true;
+                    }
+                    retry_watch_at = Instant::now() + INTERVAL;
                 }
             }
-        })
-        .context("starting resource telemetry worker")?;
-    Ok(Some(stop))
+        }
+        if reload && watcher.is_some() {
+            reload = false;
+            let endpoint = match config::read_endpoint(root) {
+                Ok(endpoint) => {
+                    reported_config_error = false;
+                    endpoint
+                }
+                Err(_) => {
+                    if !reported_config_error {
+                        diagnostics::record("telemetry.endpoint", None, "rejected");
+                        eprintln!("bkprd: resource telemetry endpoint file rejected");
+                        reported_config_error = true;
+                    }
+                    None
+                }
+            };
+            if endpoint.as_ref() != active.as_ref().map(|(endpoint, _)| endpoint) {
+                active = None;
+                if let Some(endpoint) = endpoint {
+                    match Telemetry::new(&endpoint, instance, fixture) {
+                        Ok(telemetry) => {
+                            resource_telemetry::set_active(Some(telemetry.measurements.clone()));
+                            active = Some((endpoint, telemetry));
+                            next_sample = Instant::now();
+                            diagnostics::record("telemetry.endpoint", None, "enabled");
+                            eprintln!("bkprd: resource telemetry enabled");
+                        }
+                        Err(_) => {
+                            diagnostics::record("telemetry.endpoint", None, "export_unavailable");
+                            eprintln!("bkprd: could not initialize resource telemetry");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, telemetry)) = &mut active
+            && Instant::now() >= next_sample
+        {
+            telemetry.sample();
+            next_sample = Instant::now() + INTERVAL;
+        }
+        let deadline = if active.is_some() {
+            Some(next_sample)
+        } else if watcher.is_none() {
+            Some(retry_watch_at)
+        } else {
+            None
+        };
+        let wake_result = if let Some(deadline) = deadline {
+            events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        } else {
+            events.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match wake_result {
+            Ok(()) => reload = true,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
 }
 
 struct Telemetry {
     // Keep the providers alive with the worker. Their bounded shutdown stays
     // off the host shutdown path.
-    _metrics: SdkMeterProvider,
+    metrics: SdkMeterProvider,
     traces: SdkTracerProvider,
+    exporting: Arc<AtomicBool>,
+    measurements: Arc<Measurements>,
     scans: ScanMetrics,
     _save_metrics: SaveMetrics,
     _request_metrics: TimingMetrics,
@@ -128,7 +210,19 @@ struct Telemetry {
 }
 
 impl Telemetry {
-    fn new(base: &Url, instance: String) -> Result<Self> {
+    fn new(base: &Url, instance: &str, fixture: bool) -> Result<Self> {
+        // The SDK merges ambient headers even with an explicit destination.
+        // Refuse to forward headers that may be intended for another service.
+        for name in [
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        ] {
+            ensure!(
+                std::env::var_os(name).is_none_or(|value| value.is_empty()),
+                "ambient OTLP headers are incompatible with this endpoint file"
+            );
+        }
         let endpoint = |signal| format!("{}/v1/{signal}", base.as_str().trim_end_matches('/'));
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
@@ -150,60 +244,83 @@ impl Telemetry {
             .with_timeout(TIMEOUT)
             .build()?;
         let revision = option_env!("BKPR_RESOURCE_BUILD_REVISION").unwrap_or("local");
+        let instance = instance.to_owned();
         let resource = Resource::builder_empty()
-            .with_service_name("bkprd")
+            .with_service_name(if fixture { "bkprd-fixture" } else { "bkprd" })
             .with_attributes([
                 KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
                 KeyValue::new("service.instance.id", instance.clone()),
                 KeyValue::new("daemon_id", instance),
                 KeyValue::new("bkpr.build.revision", revision),
                 KeyValue::new("bkpr.resource.telemetry.enabled", true),
+                KeyValue::new(
+                    "deployment.environment.name",
+                    if fixture { "fixture" } else { "host" },
+                ),
             ])
             .build();
+        let exporting = Arc::new(AtomicBool::new(true));
+        let measurements = Arc::new(Measurements::default());
         let metrics = SdkMeterProvider::builder()
             .with_resource(resource.clone())
             .with_reader(
-                PeriodicReader::builder(metric_exporter)
-                    .with_interval(INTERVAL)
-                    .build(),
+                PeriodicReader::builder(exporter::Exporter::new(
+                    metric_exporter,
+                    exporting.clone(),
+                ))
+                .with_interval(INTERVAL)
+                .build(),
             )
             .build();
-        let processor = BatchSpanProcessor::builder(span_exporter)
-            .with_batch_config(
-                BatchConfigBuilder::default()
-                    .with_max_queue_size(32)
-                    .build(),
-            )
-            .build();
+        let processor =
+            BatchSpanProcessor::builder(exporter::Exporter::new(span_exporter, exporting.clone()))
+                .with_batch_config(
+                    BatchConfigBuilder::default()
+                        .with_max_queue_size(32)
+                        .build(),
+                )
+                .build();
         let traces = SdkTracerProvider::builder()
             .with_resource(resource)
             .with_span_processor(processor)
             .build();
         let meter = metrics.meter("bkprd.resource");
         Ok(Self {
-            _metrics: metrics,
+            metrics,
             traces,
-            scans: ScanMetrics::new(&meter),
-            _save_metrics: SaveMetrics::new(&meter),
+            exporting,
+            measurements: measurements.clone(),
+            scans: ScanMetrics::new(&meter, measurements.clone()),
+            _save_metrics: SaveMetrics::new(&meter, measurements.clone()),
             _request_metrics: TimingMetrics::new(
                 &meter,
                 "bkpr.request.attempts",
                 "bkpr.request.wall",
                 "request.operation",
-                request_telemetry::operations,
+                measurements.clone(),
+                TimingSource::Request,
             ),
             _wait_metrics: TimingMetrics::new(
                 &meter,
                 "bkpr.wait.attempts",
                 "bkpr.wait.wall",
                 "wait.site",
-                request_telemetry::waits,
+                measurements.clone(),
+                TimingSource::Wait,
             ),
-            _spawn_metrics: SpawnMetrics::new(&meter),
-            _ci_passes: ci_counter(&meter, "bkpr.ci.discovery.attempts", |sample| sample.passes),
-            _ci_equivalent: ci_counter(&meter, "bkpr.ci.discovery.equivalent", |sample| {
-                sample.equivalent
-            }),
+            _spawn_metrics: SpawnMetrics::new(&meter, measurements.clone()),
+            _ci_passes: ci_counter(
+                &meter,
+                "bkpr.ci.discovery.attempts",
+                measurements.clone(),
+                |sample| sample.passes,
+            ),
+            _ci_equivalent: ci_counter(
+                &meter,
+                "bkpr.ci.discovery.equivalent",
+                measurements,
+                |sample| sample.equivalent,
+            ),
             collection_wall: meter
                 .f64_gauge("bkpr.telemetry.collect.duration")
                 .with_unit("s")
@@ -230,7 +347,9 @@ impl Telemetry {
             .start("bkprd.resource.collect");
         let mut attempts = 0;
         let mut failures = 0;
-        for (now, before) in resource_telemetry::scans()
+        for (now, before) in self
+            .measurements
+            .scans()
             .into_iter()
             .zip(&mut self.previous_scans)
         {
@@ -239,19 +358,19 @@ impl Telemetry {
             failures += now.errors.saturating_sub(before.map_or(0, |v| v.errors));
             *before = Some(now);
         }
-        let timeouts = resource_telemetry::barrier_timeouts();
+        let timeouts = self.measurements.barrier_timeouts();
         self.scans
             .barrier_timeouts
             .add(timeouts.saturating_sub(self.previous_timeouts), &[]);
         self.previous_timeouts = timeouts;
-        let output = pane_telemetry::output_bytes();
+        let output = self.measurements.output_bytes();
         let bytes = output.saturating_sub(self.previous_output_bytes);
         self.output_bytes.add(bytes, &[]);
         self.previous_output_bytes = output;
         span.set_attribute(KeyValue::new("bkpr.pane.pty.output_bytes", bytes as i64));
         #[cfg(target_os = "linux")]
         {
-            let reaped = resource_telemetry::successful_adoptee_reaps();
+            let reaped = self.measurements.successful_adoptee_reaps();
             self.scans
                 .adopted_reaps
                 .add(reaped.saturating_sub(self.previous_adopted_reaps), &[]);
@@ -272,12 +391,13 @@ impl Telemetry {
 fn ci_counter(
     meter: &Meter,
     name: &'static str,
+    measurements: Arc<Measurements>,
     value: fn(&DiscoverySnapshot) -> u64,
 ) -> ObservableCounter<u64> {
     meter
         .u64_observable_counter(name)
         .with_callback(move |observer| {
-            for sample in ci_telemetry::snapshots() {
+            for sample in measurements.ci_discoveries() {
                 observer.observe(
                     value(&sample),
                     &[KeyValue::new("ci.metadata.cause", sample.cause)],
@@ -295,20 +415,37 @@ struct SaveMetrics {
 }
 
 impl SaveMetrics {
-    fn new(meter: &Meter) -> Self {
+    fn new(meter: &Meter, measurements: Arc<Measurements>) -> Self {
         Self {
-            _attempts: Self::counter(meter, "bkpr.registry.save.attempts", "{save}", |s| {
-                s.attempts
-            }),
-            _failures: Self::counter(meter, "bkpr.registry.save.failures", "{save}", |s| {
-                s.failures
-            }),
-            _bytes: Self::counter(meter, "bkpr.registry.save.bytes", "By", |s| s.bytes),
+            _attempts: Self::counter(
+                meter,
+                "bkpr.registry.save.attempts",
+                "{save}",
+                measurements.clone(),
+                |s| s.attempts,
+            ),
+            _failures: Self::counter(
+                meter,
+                "bkpr.registry.save.failures",
+                "{save}",
+                measurements.clone(),
+                |s| s.failures,
+            ),
+            _bytes: Self::counter(
+                meter,
+                "bkpr.registry.save.bytes",
+                "By",
+                measurements.clone(),
+                |s| s.bytes,
+            ),
             _wall: meter
                 .f64_observable_counter("bkpr.registry.save.wall")
                 .with_unit("s")
-                .with_callback(|observer| {
-                    for save in save_telemetry::saves().filter(|save| save.attempts > 0) {
+                .with_callback(move |observer| {
+                    for save in measurements
+                        .registry_saves()
+                        .filter(|save| save.attempts > 0)
+                    {
                         observer.observe(
                             save.elapsed_us as f64 / 1e6,
                             &[KeyValue::new("registry.save.cause", save.cause)],
@@ -323,13 +460,17 @@ impl SaveMetrics {
         meter: &Meter,
         name: &'static str,
         unit: &'static str,
+        measurements: Arc<Measurements>,
         value: fn(SaveSnapshot) -> u64,
     ) -> ObservableCounter<u64> {
         meter
             .u64_observable_counter(name)
             .with_unit(unit)
             .with_callback(move |observer| {
-                for save in save_telemetry::saves().filter(|save| save.attempts > 0) {
+                for save in measurements
+                    .registry_saves()
+                    .filter(|save| save.attempts > 0)
+                {
                     observer.observe(
                         value(save),
                         &[KeyValue::new("registry.save.cause", save.cause)],
@@ -347,15 +488,25 @@ struct SpawnMetrics {
 }
 
 impl SpawnMetrics {
-    fn new(meter: &Meter) -> Self {
+    fn new(meter: &Meter, measurements: Arc<Measurements>) -> Self {
         Self {
-            _attempts: Self::counter(meter, "bkpr.program.spawn.attempts", |s| s.attempts),
-            _failures: Self::counter(meter, "bkpr.program.spawn.failures", |s| s.failures),
+            _attempts: Self::counter(
+                meter,
+                "bkpr.program.spawn.attempts",
+                measurements.clone(),
+                |s| s.attempts,
+            ),
+            _failures: Self::counter(
+                meter,
+                "bkpr.program.spawn.failures",
+                measurements.clone(),
+                |s| s.failures,
+            ),
             _wall: meter
                 .f64_observable_counter("bkpr.program.spawn.wall")
                 .with_unit("s")
-                .with_callback(|observer| {
-                    for sample in spawn_telemetry::snapshots() {
+                .with_callback(move |observer| {
+                    for sample in measurements.program_spawns() {
                         observer.observe(sample.elapsed_us as f64 / 1e6, &Self::labels(&sample));
                     }
                 })
@@ -374,16 +525,49 @@ impl SpawnMetrics {
     fn counter(
         meter: &Meter,
         name: &'static str,
+        measurements: Arc<Measurements>,
         value: fn(&SpawnSnapshot) -> u64,
     ) -> ObservableCounter<u64> {
         meter
             .u64_observable_counter(name)
             .with_callback(move |observer| {
-                for sample in spawn_telemetry::snapshots() {
+                for sample in measurements.program_spawns() {
                     observer.observe(value(&sample), &Self::labels(&sample));
                 }
             })
             .build()
+    }
+}
+
+impl Drop for Telemetry {
+    fn drop(&mut self) {
+        self.exporting.store(false, Ordering::Release);
+        resource_telemetry::set_active(None);
+        let _ = self.metrics.shutdown_with_timeout(TIMEOUT);
+        let _ = self.traces.shutdown_with_timeout(TIMEOUT);
+        diagnostics::record("telemetry.endpoint", None, "disabled");
+        eprintln!("bkprd: resource telemetry disabled");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TimingSource {
+    Request,
+    Wait,
+}
+
+impl TimingSource {
+    fn observe(self, measurements: &Measurements, observe: impl FnMut(TimingSnapshot)) {
+        match self {
+            Self::Request => measurements
+                .operation_timings()
+                .filter(|t| t.count > 0)
+                .for_each(observe),
+            Self::Wait => measurements
+                .wait_timings()
+                .filter(|t| t.count > 0)
+                .for_each(observe),
+        }
     }
 }
 
@@ -393,30 +577,32 @@ struct TimingMetrics {
 }
 
 impl TimingMetrics {
-    fn new<I: Iterator<Item = TimingSnapshot>>(
+    fn new(
         meter: &Meter,
         attempts: &'static str,
         wall: &'static str,
         label: &'static str,
-        read: impl Fn() -> I + Copy + Send + Sync + 'static,
+        measurements: Arc<Measurements>,
+        source: TimingSource,
     ) -> Self {
+        let elapsed = measurements.clone();
         Self {
             _attempts: meter
                 .u64_observable_counter(attempts)
                 .with_callback(move |observer| {
-                    for t in read().filter(|t| t.count > 0) {
+                    source.observe(&measurements, |t| {
                         observer.observe(t.count, &[KeyValue::new(label, t.name)]);
-                    }
+                    });
                 })
                 .build(),
             _wall: meter
                 .f64_observable_counter(wall)
                 .with_unit("s")
                 .with_callback(move |observer| {
-                    for t in read().filter(|t| t.count > 0) {
+                    source.observe(&elapsed, |t| {
                         observer
                             .observe(t.elapsed_us as f64 / 1e6, &[KeyValue::new(label, t.name)]);
-                    }
+                    });
                 })
                 .build(),
         }
@@ -443,7 +629,7 @@ struct ScanMetrics {
 }
 
 impl ScanMetrics {
-    fn new(meter: &Meter) -> Self {
+    fn new(meter: &Meter, measurements: Arc<Measurements>) -> Self {
         Self {
             attempts: meter.u64_counter("bkpr.process.scan.attempts").build(),
             errors: meter.u64_counter("bkpr.process.scan.errors").build(),
@@ -459,8 +645,8 @@ impl ScanMetrics {
             _window_max: meter
                 .f64_observable_gauge("bkpr.process.scan.wall_interval_max")
                 .with_unit("s")
-                .with_callback(|observer| {
-                    for (kind, max) in resource_telemetry::take_scan_window_maxima_us() {
+                .with_callback(move |observer| {
+                    for (kind, max) in measurements.take_scan_window_maxima_us() {
                         if let Some(max) = max {
                             observer.observe(max as f64 / 1e6, &[KeyValue::new("scan.kind", kind)]);
                         }
@@ -557,7 +743,7 @@ impl ScanMetrics {
 struct UsageMetrics {
     sampler: super::resource_usage::Sampler,
     process_cpu: Counter<f64>,
-    previous_cpu: [f64; 2],
+    previous_cpu: Option<[f64; 2]>,
     resident: Gauge<u64>,
     swap: Gauge<u64>,
     threads: Gauge<u64>,
@@ -576,7 +762,7 @@ impl UsageMetrics {
                 .f64_counter("bkpr.daemon.cpu.time")
                 .with_unit("s")
                 .build(),
-            previous_cpu: [0.0; 2],
+            previous_cpu: None,
             resident: meter
                 .u64_gauge("bkpr.daemon.memory.rss")
                 .with_unit("By")
@@ -607,15 +793,12 @@ impl UsageMetrics {
             return;
         };
         let current = [usage.user_seconds, usage.system_seconds];
-        for ((now, before), mode) in current
-            .into_iter()
-            .zip(self.previous_cpu)
-            .zip(["user", "system"])
-        {
-            self.process_cpu
-                .add((now - before).max(0.0), &[KeyValue::new("cpu.mode", mode)]);
+        if let Some(previous) = self.previous_cpu.replace(current) {
+            for ((now, before), mode) in current.into_iter().zip(previous).zip(["user", "system"]) {
+                self.process_cpu
+                    .add((now - before).max(0.0), &[KeyValue::new("cpu.mode", mode)]);
+            }
         }
-        self.previous_cpu = current;
         self.resident.record(usage.resident_bytes, &[]);
         if let Some(swap) = usage.swap_bytes {
             self.swap.record(swap, &[]);

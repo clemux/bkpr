@@ -5,10 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-resource-telemetry = []
+resource-telemetry = ["dep:arc-swap"]
 
 [dependencies]
 anyhow.workspace = true
+arc-swap = { version = "1.9", optional = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 bkpr-protocol = { path = "../bkpr-protocol", features = ["unix-integration"] }

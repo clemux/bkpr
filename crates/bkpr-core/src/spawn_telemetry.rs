@@ -25,8 +25,8 @@ impl Source {
 
 pub(crate) fn measure<T, E>(source: Source, spawn: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     #[cfg(feature = "resource-telemetry")]
-    if crate::resource_telemetry::enabled() {
-        return counters::measure(source, spawn);
+    if let Some(measurements) = crate::resource_telemetry::active() {
+        return measurements.spawns.measure(source, spawn);
     }
     let _ = source;
     spawn()
@@ -50,7 +50,13 @@ mod counters {
         ("ci", "gh.graphql", "provider_batch"),
         ("pane", "pty_program", "pane_launch"),
     ];
-    static COUNTERS: [Counters; SOURCES.len()] = [const { Counters::new() }; SOURCES.len()];
+    pub(crate) struct Spawns([Counters; SOURCES.len()]);
+
+    impl Default for Spawns {
+        fn default() -> Self {
+            Self([const { Counters::new() }; SOURCES.len()])
+        }
+    }
 
     struct Counters {
         attempts: AtomicU64,
@@ -68,20 +74,23 @@ mod counters {
         }
     }
 
-    pub(super) fn measure<T, E>(
-        source: Source,
-        spawn: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
-        let start = Instant::now();
-        let result = spawn();
-        let elapsed_us = start.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
-        let counters = &COUNTERS[source as usize];
-        counters.elapsed_us.fetch_add(elapsed_us, Relaxed);
-        if result.is_err() {
-            counters.failures.fetch_add(1, Relaxed);
+    impl Spawns {
+        pub(crate) fn measure<T, E>(
+            &self,
+            source: Source,
+            spawn: impl FnOnce() -> Result<T, E>,
+        ) -> Result<T, E> {
+            let start = Instant::now();
+            let result = spawn();
+            let elapsed_us = start.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+            let counters = &self.0[source as usize];
+            counters.elapsed_us.fetch_add(elapsed_us, Relaxed);
+            if result.is_err() {
+                counters.failures.fetch_add(1, Relaxed);
+            }
+            counters.attempts.fetch_add(1, Relaxed);
+            result
         }
-        counters.attempts.fetch_add(1, Relaxed);
-        result
     }
 
     /// Completed program spawn attempts grouped by a fixed source.
@@ -100,22 +109,25 @@ mod counters {
         pub elapsed_us: u64,
     }
 
-    /// Spawn counts and wall time in categories with measured calls.
-    pub fn snapshots() -> impl Iterator<Item = SpawnSnapshot> {
-        SOURCES
-            .into_iter()
-            .zip(&COUNTERS)
-            .map(|((owner, command, trigger), counters)| SpawnSnapshot {
-                owner,
-                command,
-                trigger,
-                attempts: counters.attempts.load(Relaxed),
-                failures: counters.failures.load(Relaxed),
-                elapsed_us: counters.elapsed_us.load(Relaxed),
-            })
-            .filter(|sample| sample.attempts > 0)
+    impl Spawns {
+        pub(crate) fn snapshots(&self) -> impl Iterator<Item = SpawnSnapshot> + '_ {
+            SOURCES
+                .into_iter()
+                .zip(&self.0)
+                .map(|((owner, command, trigger), counters)| SpawnSnapshot {
+                    owner,
+                    command,
+                    trigger,
+                    attempts: counters.attempts.load(Relaxed),
+                    failures: counters.failures.load(Relaxed),
+                    elapsed_us: counters.elapsed_us.load(Relaxed),
+                })
+                .filter(|sample| sample.attempts > 0)
+        }
     }
 }
 
 #[cfg(feature = "resource-telemetry")]
-pub use counters::{SpawnSnapshot, snapshots};
+pub use counters::SpawnSnapshot;
+#[cfg(feature = "resource-telemetry")]
+pub(crate) use counters::Spawns;

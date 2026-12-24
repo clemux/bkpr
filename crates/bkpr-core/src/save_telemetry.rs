@@ -1,8 +1,12 @@
 //! Opt-in metrics for attempts to durably save the session registry.
 
 use crate::registry::SaveCause;
+use crate::resource_telemetry::{self, Measurements};
 use std::{
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::Instant,
 };
 
@@ -14,7 +18,13 @@ const CAUSES: [&str; 6] = [
     "recovery_title",
     "directory_and_recovery_title",
 ];
-static SAVES: [SaveCounters; CAUSES.len()] = [const { SaveCounters::new() }; CAUSES.len()];
+pub(crate) struct Saves([SaveCounters; CAUSES.len()]);
+
+impl Default for Saves {
+    fn default() -> Self {
+        Self([const { SaveCounters::new() }; CAUSES.len()])
+    }
+}
 
 struct SaveCounters {
     attempts: AtomicU64,
@@ -62,27 +72,41 @@ pub struct SaveSnapshot {
     pub elapsed_us: u64,
 }
 
-/// Read the accumulated save timings without touching the registry or disk.
-pub fn saves() -> impl Iterator<Item = SaveSnapshot> {
-    CAUSES
-        .iter()
-        .zip(&SAVES)
-        .map(|(cause, counters)| SaveSnapshot {
-            cause,
-            attempts: counters.attempts.load(Relaxed),
-            failures: counters.failures.load(Relaxed),
-            bytes: counters.bytes.load(Relaxed),
-            elapsed_us: counters.elapsed_us.load(Relaxed),
-        })
+impl Saves {
+    pub(crate) fn snapshots(&self) -> impl Iterator<Item = SaveSnapshot> + '_ {
+        CAUSES
+            .iter()
+            .zip(&self.0)
+            .map(|(cause, counters)| SaveSnapshot {
+                cause,
+                attempts: counters.attempts.load(Relaxed),
+                failures: counters.failures.load(Relaxed),
+                bytes: counters.bytes.load(Relaxed),
+                elapsed_us: counters.elapsed_us.load(Relaxed),
+            })
+    }
 }
 
-pub(crate) fn start() -> Option<Instant> {
-    crate::resource_telemetry::enabled().then(Instant::now)
+pub(crate) struct Save {
+    started: Instant,
+    measurements: Arc<Measurements>,
 }
 
-pub(crate) fn finish(started: Instant, cause: SaveCause, saved_bytes: Option<u64>) {
-    let elapsed = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
-    SAVES[cause as usize].record(elapsed, saved_bytes);
+pub(crate) fn start() -> Option<Save> {
+    Some(Save {
+        measurements: resource_telemetry::active()?,
+        started: Instant::now(),
+    })
+}
+
+pub(crate) fn finish(save: Save, cause: SaveCause, saved_bytes: Option<u64>) {
+    let elapsed = save
+        .started
+        .elapsed()
+        .as_micros()
+        .try_into()
+        .unwrap_or(u64::MAX);
+    save.measurements.saves.0[cause as usize].record(elapsed, saved_bytes);
 }
 
 #[cfg(test)]

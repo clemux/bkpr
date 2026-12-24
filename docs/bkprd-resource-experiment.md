@@ -9,18 +9,31 @@ Telemetry is off unless a regular file named `resource-telemetry-endpoint`
 exists under the host daemon's state root. Write one HTTP base URL for a trusted
 local collector, such as `http://127.0.0.1:14318`. The worker sends OTLP
 protobuf to `/v1/metrics` and `/v1/traces`. Use a collector for authentication
-and onward delivery. The host checks the file at startup. Removing it and
-restarting disables export. Use a private sandbox for on/off comparisons.
+and onward delivery. The worker watches the state directory and rereads the
+file when it changes. Replace it atomically to change destinations. A missing
+or invalid file switches off metrics and traces. Use a private sandbox for
+on/off comparisons.
 
 The exporter uses the maintained OpenTelemetry Rust SDK with OTLP/HTTP. A
 blocking HTTP client on exporter threads reuses one connection pool, has a
 two-second request deadline, and ignores proxy settings and redirects. A
 periodic metric reader aggregates data in memory and the trace batch queue
 holds at most 32 spans. The branch does not add a retry queue or send data
-through the local diagnostic log. The dependency ships only with the feature.
+through the local diagnostic log. Each destination has its own counters,
+providers and queues. Retiring a destination closes its export gate before
+provider shutdown. An admitted HTTP export can finish within its request
+deadline. New destinations start with fresh counters.
+
+The feature adds `arc-swap` 1.9.3 (Apache-2.0 or MIT) to publish each active
+counter set atomically. Its lock-free readers keep the timed request and PTY
+paths independent of endpoint changes. Existing `notify` 8.2 watches the
+directory and coalesces changes before the worker rereads the file.
 
 The resource identifies `bkprd` by `daemon_id`, `service.instance.id` and
-`bkpr.build.revision`. Every five seconds the worker samples:
+`bkpr.build.revision`. Daemons started by `just sandbox` or with an explicit
+daemon `--home` report service name `bkprd-fixture` and environment `fixture`.
+The usual service reports environment `host`. Local diagnostics record endpoint
+state changes without the URL. Every five seconds the worker samples:
 
 - `bkpr.daemon.cpu.time` and `bkpr.daemon.thread.cpu.time`, cumulative CPU
   seconds by user and system mode. The thread series accumulates intervals

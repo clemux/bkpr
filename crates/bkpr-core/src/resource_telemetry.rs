@@ -1,34 +1,86 @@
 //! Opt-in, bounded measurements of the existing process scans.
 
+use crate::{
+    ci_telemetry::{DiscoveryCounters, DiscoverySnapshot},
+    request_telemetry::{RequestCounters, TimingSnapshot},
+    save_telemetry::{SaveSnapshot, Saves},
+    spawn_telemetry::{SpawnSnapshot, Spawns},
+};
+use arc_swap::ArcSwapOption;
 use std::{
     cell::RefCell,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
     time::Instant,
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static SCANS: [ScanCounters; 4] = [const { ScanCounters::new() }; 4];
+static ACTIVE: ArcSwapOption<Measurements> = ArcSwapOption::const_empty();
 const SCAN_LABELS: [&str; 4] = [
     "ownership_scoped",
     "ownership_fallback",
     "lifecycle_full",
     "discovery_scoped",
 ];
-static BARRIER_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
-static ADOPTEE_REAPS: AtomicU64 = AtomicU64::new(0);
-
 thread_local! {
     static TALLY: RefCell<Option<Tally>> = const { RefCell::new(None) };
 }
 
-/// Turn on process scan measurement for this daemon.
-pub fn enable() {
-    ENABLED.store(true, Relaxed);
+/// Fresh counters for one continuous export configuration.
+pub struct Measurements {
+    scans: [ScanCounters; 4],
+    barrier_timeouts: AtomicU64,
+    #[cfg(target_os = "linux")]
+    adopted_reaps: AtomicU64,
+    pub(crate) output_bytes: AtomicU64,
+    pub(crate) requests: RequestCounters,
+    pub(crate) saves: Saves,
+    pub(crate) spawns: Spawns,
+    pub(crate) ci: DiscoveryCounters,
 }
 
-pub(crate) fn enabled() -> bool {
-    ENABLED.load(Relaxed)
+impl Default for Measurements {
+    fn default() -> Self {
+        Self {
+            scans: [const { ScanCounters::new() }; 4],
+            barrier_timeouts: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            adopted_reaps: AtomicU64::new(0),
+            output_bytes: AtomicU64::new(0),
+            requests: RequestCounters::default(),
+            saves: Saves::default(),
+            spawns: Spawns::default(),
+            ci: DiscoveryCounters::default(),
+        }
+    }
+}
+
+/// Publish or retire the daemon's current counters from the telemetry worker.
+///
+/// Existing measurements hold their original counters until they complete.
+pub fn set_active(measurements: Option<Arc<Measurements>>) {
+    let enabled = measurements.is_some();
+    if !enabled {
+        ENABLED.store(false, Relaxed);
+    }
+    ACTIVE.store(measurements);
+    if enabled {
+        ENABLED.store(true, Relaxed);
+    }
+}
+
+pub(crate) fn active() -> Option<Arc<Measurements>> {
+    ENABLED.load(Relaxed).then(|| ACTIVE.load_full()).flatten()
+}
+
+pub(crate) fn record(update: impl FnOnce(&Measurements)) {
+    if ENABLED.load(Relaxed)
+        && let Some(measurements) = ACTIVE.load().as_ref()
+    {
+        update(measurements);
+    }
 }
 
 /// Measurements for one process scan path.
@@ -163,72 +215,104 @@ pub(crate) enum ScanKind {
     DiscoveryScoped = 3,
 }
 
-/// Return current scan totals without locking or triggering a scan.
-pub fn scans() -> [ScanSnapshot; 4] {
-    std::array::from_fn(|i| {
-        let c = &SCANS[i];
-        let available = c.succeeded.load(std::sync::atomic::Ordering::Acquire);
-        let linux = available && cfg!(target_os = "linux");
-        let commands = linux.then(|| c.child_commands.each_ref().map(|n| n.load(Relaxed)));
-        let ownership_zombies = c.ownership_zombies.load(Relaxed);
-        ScanSnapshot {
-            kind: SCAN_LABELS[i],
-            count: c.count.load(Relaxed),
-            errors: c.errors.load(Relaxed),
-            limit_hits: c.limit_hits.load(Relaxed),
-            total_us: c.total_us.load(Relaxed),
-            max_us: c.max_us.load(Relaxed),
-            cpu_total_us: c.cpu_total_us.load(Relaxed),
-            cpu_samples: c.cpu_samples.load(Relaxed),
-            entries: available.then(|| c.entries.load(Relaxed)),
-            zombie_reads: linux.then(|| c.zombies.load(Relaxed)),
-            daemon_child_zombie_reads: commands.map(|counts| counts.iter().sum()),
-            daemon_child_zombie_commands: commands,
-            daemon_child_zombies_by_ownership: (ownership_zombies != u64::MAX)
-                .then_some([(ownership_zombies >> 32) as u32, ownership_zombies as u32]),
-        }
-    })
-}
+impl Measurements {
+    /// Return scan totals for this configuration without triggering a scan.
+    pub fn scans(&self) -> [ScanSnapshot; 4] {
+        std::array::from_fn(|i| {
+            let c = &self.scans[i];
+            let available = c.succeeded.load(std::sync::atomic::Ordering::Acquire);
+            let linux = available && cfg!(target_os = "linux");
+            let commands = linux.then(|| c.child_commands.each_ref().map(|n| n.load(Relaxed)));
+            let ownership_zombies = c.ownership_zombies.load(Relaxed);
+            ScanSnapshot {
+                kind: SCAN_LABELS[i],
+                count: c.count.load(Relaxed),
+                errors: c.errors.load(Relaxed),
+                limit_hits: c.limit_hits.load(Relaxed),
+                total_us: c.total_us.load(Relaxed),
+                max_us: c.max_us.load(Relaxed),
+                cpu_total_us: c.cpu_total_us.load(Relaxed),
+                cpu_samples: c.cpu_samples.load(Relaxed),
+                entries: available.then(|| c.entries.load(Relaxed)),
+                zombie_reads: linux.then(|| c.zombies.load(Relaxed)),
+                daemon_child_zombie_reads: commands.map(|counts| counts.iter().sum()),
+                daemon_child_zombie_commands: commands,
+                daemon_child_zombies_by_ownership: (ownership_zombies != u64::MAX)
+                    .then_some([(ownership_zombies >> 32) as u32, ownership_zombies as u32]),
+            }
+        })
+    }
 
-/// Drain the maximum elapsed scan time since the previous call, in scan order.
-///
-/// The single exporter calls this once per collection interval. An empty
-/// interval has no value, while cumulative totals remain available in [`scans`].
-pub fn take_scan_window_maxima_us() -> [(&'static str, Option<u64>); 4] {
-    std::array::from_fn(|i| (SCAN_LABELS[i], SCANS[i].take_window_max_us()))
-}
+    /// Drain the maximum elapsed scan time since the previous call, in scan order.
+    ///
+    /// The single exporter calls this once per collection interval. An empty
+    /// interval has no value, while cumulative totals remain available in [`Self::scans`].
+    pub fn take_scan_window_maxima_us(&self) -> [(&'static str, Option<u64>); 4] {
+        std::array::from_fn(|i| (SCAN_LABELS[i], self.scans[i].take_window_max_us()))
+    }
 
-/// Number of lifecycle wait requests that failed to complete their barrier.
-pub fn barrier_timeouts() -> u64 {
-    BARRIER_TIMEOUTS.load(Relaxed)
-}
+    /// Number of lifecycle wait requests that failed to complete their barrier.
+    pub fn barrier_timeouts(&self) -> u64 {
+        self.barrier_timeouts.load(Relaxed)
+    }
 
-pub(crate) fn barrier_timeout() {
-    if enabled() {
-        BARRIER_TIMEOUTS.fetch_add(1, Relaxed);
+    /// Successful exact-PID waits by the Linux adopted pane child reaper.
+    #[cfg(target_os = "linux")]
+    pub fn successful_adoptee_reaps(&self) -> u64 {
+        self.adopted_reaps.load(Relaxed)
+    }
+
+    /// PTY output bytes read while measurements were enabled, before forwarding.
+    pub fn output_bytes(&self) -> u64 {
+        self.output_bytes.load(Relaxed)
+    }
+
+    /// Timing totals for decoded native operations, including returned errors.
+    pub fn operation_timings(&self) -> impl Iterator<Item = TimingSnapshot> + '_ {
+        self.requests.operations()
+    }
+
+    /// Timing totals for the measured acquisition sites.
+    pub fn wait_timings(&self) -> impl Iterator<Item = TimingSnapshot> + '_ {
+        self.requests.waits()
+    }
+
+    /// Accumulated registry save timings without touching the registry or disk.
+    pub fn registry_saves(&self) -> impl Iterator<Item = SaveSnapshot> + '_ {
+        self.saves.snapshots()
+    }
+
+    /// Spawn count and wall time in categories with measured calls.
+    pub fn program_spawns(&self) -> impl Iterator<Item = SpawnSnapshot> + '_ {
+        self.spawns.snapshots()
+    }
+
+    /// CI discovery calls grouped by their observed metadata change.
+    pub fn ci_discoveries(&self) -> impl Iterator<Item = DiscoverySnapshot> + '_ {
+        self.ci.snapshots()
     }
 }
 
-/// Successful exact-PID waits by the Linux adopted pane child reaper.
-#[cfg(target_os = "linux")]
-pub fn successful_adoptee_reaps() -> u64 {
-    ADOPTEE_REAPS.load(Relaxed)
+pub(crate) fn barrier_timeout() {
+    record(|measurements| {
+        measurements.barrier_timeouts.fetch_add(1, Relaxed);
+    });
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn adoptee_reaped() {
-    if enabled() {
-        ADOPTEE_REAPS.fetch_add(1, Relaxed);
-    }
+    record(|measurements| {
+        measurements.adopted_reaps.fetch_add(1, Relaxed);
+    });
 }
 
 pub(crate) fn scan<K, V>(
     kind: ScanKind,
     operation: impl FnOnce() -> anyhow::Result<std::collections::HashMap<K, V>>,
 ) -> anyhow::Result<std::collections::HashMap<K, V>> {
-    if !enabled() {
+    let Some(measurements) = active() else {
         return operation();
-    }
+    };
     let started = Instant::now();
     let cpu_started = thread_cpu_us();
     #[cfg(target_os = "linux")]
@@ -244,7 +328,7 @@ pub(crate) fn scan<K, V>(
     let cpu_elapsed = cpu_started.and_then(|before| thread_cpu_us()?.checked_sub(before));
     let tally = TALLY.take().unwrap_or_default();
     let elapsed = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
-    let counters = &SCANS[kind as usize];
+    let counters = &measurements.scans[kind as usize];
     counters.record_timing(elapsed, cpu_elapsed);
     match &result {
         Ok(table) => {

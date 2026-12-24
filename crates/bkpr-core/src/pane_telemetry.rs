@@ -1,18 +1,11 @@
 //! Opt-in measurements of terminal output and pane thread ownership.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-static OUTPUT_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// PTY output bytes read while measurements were enabled, before forwarding.
-pub fn output_bytes() -> u64 {
-    OUTPUT_BYTES.load(Relaxed)
-}
+use std::sync::atomic::Ordering::Relaxed;
 
 pub(crate) fn record_output_bytes(bytes: usize) {
-    if crate::resource_telemetry::enabled() {
-        OUTPUT_BYTES.fetch_add(bytes as u64, Relaxed);
-    }
+    crate::resource_telemetry::record(|measurements| {
+        measurements.output_bytes.fetch_add(bytes as u64, Relaxed);
+    });
 }
 
 #[cfg(target_os = "linux")]

@@ -187,7 +187,8 @@ fn run(cli: Cli) -> Result<()> {
     };
     diagnostics::record("daemon.start", None, "success");
     #[cfg(feature = "resource-telemetry")]
-    let _telemetry = resource_telemetry::start(&state_root, &host.info().daemon_id);
+    let _telemetry =
+        resource_telemetry::start(&state_root, &host.info().daemon_id, cli.home.is_some());
     let result = match selected.zip(startup) {
         Some((name, (defaults, initial))) => host.serve_initial(name, defaults, initial),
         None => host.serve(),

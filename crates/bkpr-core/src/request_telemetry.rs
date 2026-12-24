@@ -1,11 +1,15 @@
 //! Bounded timings for decoded native requests and their contention points.
 
+use crate::resource_telemetry::{self, Measurements};
 use bkpr_protocol::{
     AgentRequest, NotificationRequest, Operation, PaneRequest, PushRequest,
     channels::ChannelRequest, display::DisplayAction, roles::RoleRequest,
 };
 use std::{
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::Instant,
 };
 
@@ -205,9 +209,6 @@ operation_labels! {
     }
 }
 
-static REQUESTS: [Timing; RequestKind::LABELS.len()] =
-    [const { Timing::new() }; RequestKind::LABELS.len()];
-
 /// Contention points measured on the native transport and channel storage paths.
 #[derive(Clone, Copy)]
 pub(crate) enum WaitKind {
@@ -230,7 +231,19 @@ impl WaitKind {
     ];
 }
 
-static WAITS: [Timing; WaitKind::LABELS.len()] = [const { Timing::new() }; WaitKind::LABELS.len()];
+pub(crate) struct RequestCounters {
+    requests: [Timing; RequestKind::LABELS.len()],
+    waits: [Timing; WaitKind::LABELS.len()],
+}
+
+impl Default for RequestCounters {
+    fn default() -> Self {
+        Self {
+            requests: [const { Timing::new() }; RequestKind::LABELS.len()],
+            waits: [const { Timing::new() }; WaitKind::LABELS.len()],
+        }
+    }
+}
 
 struct Timing {
     count: AtomicU64,
@@ -265,26 +278,32 @@ pub struct TimingSnapshot {
     pub elapsed_us: u64,
 }
 
-/// Timing totals for decoded native operations, including returned errors.
-pub fn operations() -> impl Iterator<Item = TimingSnapshot> {
-    RequestKind::LABELS
-        .iter()
-        .zip(&REQUESTS)
-        .map(|(name, timing)| timing.snapshot(name))
+impl RequestCounters {
+    pub(crate) fn operations(&self) -> impl Iterator<Item = TimingSnapshot> + '_ {
+        RequestKind::LABELS
+            .iter()
+            .zip(&self.requests)
+            .map(|(name, timing)| timing.snapshot(name))
+    }
+
+    pub(crate) fn waits(&self) -> impl Iterator<Item = TimingSnapshot> + '_ {
+        WaitKind::LABELS
+            .iter()
+            .zip(&self.waits)
+            .map(|(name, timing)| timing.snapshot(name))
+    }
 }
 
-/// Timing totals for the measured acquisition sites.
-pub fn waits() -> impl Iterator<Item = TimingSnapshot> {
-    WaitKind::LABELS
-        .iter()
-        .zip(&WAITS)
-        .map(|(name, timing)| timing.snapshot(name))
+enum Timed {
+    Request(RequestKind),
+    Wait(WaitKind),
 }
 
 #[must_use]
 pub(crate) struct Timer {
     started: Instant,
-    timing: &'static Timing,
+    measurements: Arc<Measurements>,
+    timed: Timed,
 }
 
 impl Drop for Timer {
@@ -295,21 +314,50 @@ impl Drop for Timer {
             .as_micros()
             .try_into()
             .unwrap_or(u64::MAX);
-        self.timing.elapsed_us.fetch_add(elapsed_us, Relaxed);
-        self.timing.count.fetch_add(1, Relaxed);
+        let counters = &self.measurements.requests;
+        let timing = match self.timed {
+            Timed::Request(kind) => &counters.requests[kind as usize],
+            Timed::Wait(kind) => &counters.waits[kind as usize],
+        };
+        timing.elapsed_us.fetch_add(elapsed_us, Relaxed);
+        timing.count.fetch_add(1, Relaxed);
     }
 }
 
 pub(crate) fn request(operation: &Operation) -> Option<Timer> {
-    crate::resource_telemetry::enabled().then(|| Timer {
-        timing: &REQUESTS[RequestKind::operation(operation) as usize],
+    Some(Timer {
+        measurements: resource_telemetry::active()?,
+        timed: Timed::Request(RequestKind::operation(operation)),
         started: Instant::now(),
     })
 }
 
 pub(crate) fn wait(kind: WaitKind) -> Option<Timer> {
-    crate::resource_telemetry::enabled().then(|| Timer {
-        timing: &WAITS[kind as usize],
+    Some(Timer {
+        measurements: resource_telemetry::active()?,
+        timed: Timed::Wait(kind),
         started: Instant::now(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finishing_a_request_cannot_write_into_the_next_counter_set() {
+        let previous = Arc::new(Measurements::default());
+        let pending = Timer {
+            measurements: previous.clone(),
+            timed: Timed::Request(RequestKind::operation(&Operation::Inspect)),
+            started: Instant::now(),
+        };
+        let next = Measurements::default();
+        drop(pending);
+        assert_eq!(
+            previous.operation_timings().map(|t| t.count).sum::<u64>(),
+            1
+        );
+        assert!(next.operation_timings().all(|t| t.count == 0));
+    }
 }

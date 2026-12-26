@@ -397,7 +397,22 @@ mod platform {
         os::unix::{ffi::OsStringExt, fs::MetadataExt},
     };
     fn parse_stat(pid: i32, stat: &str, boot: &str, include_exited: bool) -> Option<Process> {
-        let (_prefix, tail) = stat.rsplit_once(") ")?;
+        let process = parse_fields(pid, stat, boot, include_exited)?;
+        #[cfg(feature = "resource-telemetry")]
+        if let Some((prefix, tail)) = stat.rsplit_once(") ")
+            && tail.starts_with('Z')
+        {
+            crate::resource_telemetry::zombie_stat(
+                pid,
+                process.birth_ticks,
+                process.parent,
+                prefix,
+            );
+        }
+        Some(process)
+    }
+    fn parse_fields(pid: i32, stat: &str, boot: &str, include_exited: bool) -> Option<Process> {
+        let (_, tail) = stat.rsplit_once(") ")?;
         let mut fields = tail.split_whitespace();
         let state = fields.next()?;
         if !include_exited && matches!(state, "Z" | "X") {
@@ -409,10 +424,6 @@ mod platform {
         let tty = fields.next()?.parse::<i64>().ok()? as u64;
         let foreground = fields.next()?.parse().ok()?;
         let birth_ticks = fields.nth(13)?.parse().ok()?;
-        #[cfg(feature = "resource-telemetry")]
-        if state == "Z" {
-            crate::resource_telemetry::zombie_stat(pid, birth_ticks, parent, _prefix);
-        }
         Some(Process {
             pid,
             parent,
@@ -590,17 +601,58 @@ mod platform {
     }
 
     /// Observe daemon descendants (including adopted children) and exact retained pane members.
+    /// Other users' processes are walked through but never returned, as in a full scan.
     pub(crate) fn ownership_snapshot(
         retained: impl IntoIterator<Item = (i32, u64)>,
     ) -> Result<HashMap<i32, Process>> {
         require_children_abi()?;
-        let daemon = scoped_process(std::process::id() as i32, true)?;
-        descendant_snapshot(
-            std::iter::once(Ok(daemon)).chain(retained.into_iter().map(|(pid, birth)| {
-                Ok(scoped_process(pid, true)?.filter(|p| p.birth_ticks == birth))
-            })),
-            |pid| scoped_process(pid, true),
-        )
+        owned_descendants(std::process::id() as i32, retained, ownership_process)
+    }
+
+    /// `inspect` also reports whether the process belongs to this user.
+    fn owned_descendants(
+        daemon: i32,
+        retained: impl IntoIterator<Item = (i32, u64)>,
+        inspect: impl Fn(i32) -> Result<Option<(Process, bool)>>,
+    ) -> Result<HashMap<i32, Process>> {
+        let foreign = std::cell::RefCell::new(std::collections::HashSet::new());
+        let visit = |pid| -> Result<Option<Process>> {
+            Ok(inspect(pid)?.map(|(process, owned)| {
+                if !owned {
+                    foreign.borrow_mut().insert(pid);
+                }
+                process
+            }))
+        };
+        let mut table = descendant_snapshot(
+            std::iter::once(visit(daemon)).chain(
+                retained
+                    .into_iter()
+                    .map(|(pid, birth)| Ok(visit(pid)?.filter(|p| p.birth_ticks == birth))),
+            ),
+            visit,
+        )?;
+        // Consumers derive cleanup ownership and signal targets from this table.
+        table.retain(|pid, _| !foreign.borrow().contains(pid));
+        Ok(table)
+    }
+
+    fn ownership_process(pid: i32) -> Result<Option<(Process, bool)>> {
+        let directory = PathBuf::from(format!("/proc/{pid}"));
+        match fs::metadata(&directory) {
+            Ok(metadata) if metadata.uid() != unsafe { libc::geteuid() } => {}
+            _ => return Ok(scoped_process(pid, true)?.map(|process| (process, true))),
+        }
+        match fs::read_to_string(directory.join("stat")) {
+            Ok(stat) => Ok(Some((
+                parse_fields(pid, &stat, boot()?, true).ok_or_else(|| {
+                    anyhow::anyhow!("invalid Linux process stat during scoped inspection")
+                })?,
+                false,
+            ))),
+            Err(error) if gone(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn descendant_snapshot(
@@ -843,7 +895,10 @@ mod platform {
     }
     #[cfg(test)]
     mod tests {
-        use super::{descendant_snapshot, launch_in_pane, pane_snapshot, process, snapshot};
+        use super::{
+            descendant_snapshot, launch_in_pane, owned_descendants, pane_snapshot, process,
+            require_children_abi, snapshot,
+        };
         use std::{
             fs,
             io::Read,
@@ -909,6 +964,44 @@ mod platform {
                 assert_eq!(snapshot().unwrap()[&child].parent, pane.pid);
                 drop(release);
             });
+        }
+
+        #[test]
+        fn ownership_walks_through_other_users_processes_without_returning_them() {
+            if require_children_abi().is_err() {
+                return;
+            }
+            // Only this small tree is walked: other tests' children come and go.
+            let mut top = Command::new("/bin/sh")
+                .args(["-c", "/bin/sh -c '/bin/sleep 60 & echo $! $$; wait' & wait"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let daemon = top.id() as i32;
+            let mut line = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(top.stdout.as_mut().unwrap()),
+                &mut line,
+            )
+            .unwrap();
+            let (below, middle) = line.trim().split_once(' ').unwrap();
+            let (below, middle): (i32, i32) = (below.parse().unwrap(), middle.parse().unwrap());
+            let birth = process(middle).unwrap().unwrap().birth_ticks;
+            // The second pass also retains the process that now belongs to another user.
+            let tables = [None, Some((middle, birth))].map(|retained| {
+                owned_descendants(daemon, retained, |pid| {
+                    Ok(process(pid)?.map(|p| (p, pid != middle)))
+                })
+            });
+            // Bottom first: each shell then ends by itself.
+            unsafe { libc::kill(below, libc::SIGKILL) };
+            top.wait().unwrap();
+            for table in tables {
+                let table = table.unwrap();
+                assert!(table.contains_key(&daemon));
+                assert!(!table.contains_key(&middle));
+                assert_eq!(table[&below].parent, middle);
+            }
         }
 
         #[test]

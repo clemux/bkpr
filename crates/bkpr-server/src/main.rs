@@ -80,8 +80,15 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     #[cfg(target_os = "linux")]
-    bkpr_core::git_child::configure();
+    {
+        bkpr_core::git_child::configure();
+        bkpr_core::daemon::run_with_child_reaper(move || run_host(cli))
+    }
+    #[cfg(not(target_os = "linux"))]
+    run_host(cli)
+}
 
+fn run_host(cli: Cli) -> Result<()> {
     let socket = cli
         .socket
         .map(Ok)

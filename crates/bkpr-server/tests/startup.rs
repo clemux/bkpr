@@ -1629,6 +1629,76 @@ fn wait_for_retired_session(daemon: &mut Daemon, socket: &Path) {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn host_reaps_unlinked_orphans_before_and_after_the_last_session() {
+    // A daemon helper's descendants cannot be linked to a pane, even if a
+    // sampler sees the entire fork. Keep the second one alive across shutdown.
+    let fixture = Fixture::new();
+    let bin = fixture._root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+if mkdir "$HOME/probe" 2>/dev/null; then
+    cd "$HOME/probe" || exit 1
+    for gate in early late; do
+        (while [ -d "$HOME/probe" ] && [ ! -f "$gate" ]; do sleep 0.02; done) </dev/null >/dev/null 2>&1 &
+        echo "$!" >> children
+    done
+    printf ready > ready
+fi
+echo 'not a git repository' >&2
+exit 128
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = fixture.command(&["/bin/sh", "-c", "exec sleep 60"]);
+    let path = std::env::var_os("PATH").unwrap();
+    command.env(
+        "PATH",
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap(),
+    );
+    let mut daemon = fixture.start_command(command);
+    let probe = fixture.home.join("probe");
+    wait_for(&probe.join("ready"), b"ready");
+    let pids = fs::read_to_string(probe.join("children")).unwrap();
+    let (early, late) = pids.trim().split_once('\n').unwrap();
+    let wait = |pid: &str, parent: Option<u32>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
+            match (&stat, parent) {
+                (Err(e), None) if e.kind() == std::io::ErrorKind::NotFound => return,
+                (Ok(stat), Some(parent)) => {
+                    let mut fields = stat.rsplit_once(") ").unwrap().1.split_whitespace();
+                    assert_ne!(fields.next(), Some("Z"), "orphan exited before release");
+                    if fields.next().unwrap().parse::<u32>().unwrap() == parent {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "unexpected orphan state: {stat:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(early, Some(daemon.child.id()));
+    fs::write(probe.join("early"), b"").unwrap();
+    wait(early, None);
+    daemon.send(Operation::Shutdown);
+    wait_for_retired_session(&mut daemon, &fixture.socket);
+    wait(late, Some(daemon.child.id()));
+    fs::write(probe.join("late"), b"").unwrap();
+    wait(late, None);
+    daemon.shutdown_host();
+}
+
 #[test]
 fn one_host_pid_owns_independent_sessions_and_remains_idle_after_final_session_end() {
     let fixture = Fixture::new();

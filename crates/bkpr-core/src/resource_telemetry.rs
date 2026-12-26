@@ -256,7 +256,7 @@ impl Measurements {
         self.barrier_timeouts.load(Relaxed)
     }
 
-    /// Successful exact-PID waits by the Linux adopted pane child reaper.
+    /// Successful exact-PID waits for adopted Linux children.
     #[cfg(target_os = "linux")]
     pub fn successful_adoptee_reaps(&self) -> u64 {
         self.adopted_reaps.load(Relaxed)

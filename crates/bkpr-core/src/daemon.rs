@@ -23,6 +23,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+pub use crate::process_tree::run_with_child_reaper;
+
 /// Trusted host paths and the matching utility configured for session-owned panes.
 pub struct HostConfig {
     /// Private host control socket; its parent contains derived session sockets.

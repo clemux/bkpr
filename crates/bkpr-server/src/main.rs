@@ -73,6 +73,8 @@ fn main() {
 /// glibc allows eight arenas per CPU and seldom returns the memory they retain,
 /// so request peaks on many short-lived threads would add up. Setting the bound
 /// here rather than through `MALLOC_ARENA_MAX` keeps it out of pane environments.
+/// The bound is fixed: it replaces even a stricter `MALLOC_ARENA_MAX` or
+/// `GLIBC_TUNABLES` inherited by the daemon.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn bound_malloc_arenas() {
     const ARENAS: libc::c_int = 8;

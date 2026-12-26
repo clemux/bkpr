@@ -11,8 +11,11 @@ loopback address, such as `http://127.0.0.1:14318` or `http://[::1]:14318`. The
 worker sends OTLP protobuf to `/v1/metrics` and `/v1/traces`. Use a collector for
 authentication and onward delivery. The worker checks the file at startup and
 every five seconds. Replace it atomically to change destinations. A missing or
-invalid file switches off metrics and traces. Use a private sandbox for on/off
-comparisons. When exporter setup returns an error, the worker keeps retrying
+invalid endpoint switches off metrics and traces. A valid endpoint enables
+resource metrics and the existing `bkprd.resource.collect` spans. Channel
+spans require a [separate opt-in](#daemon-only-channel-traces).
+Use a private sandbox for on/off comparisons.
+When exporter setup returns an error, the worker keeps retrying
 and submits one notice to local diagnostics. Changing the endpoint or starting
 the exporter resets that limit. Endpoint notices use the bounded diagnostics
 queue so a blocked stderr pipe cannot hold up a switch. Nonempty ambient OTLP
@@ -23,7 +26,7 @@ The exporter uses the maintained OpenTelemetry Rust SDK with OTLP/HTTP. A
 blocking HTTP client on exporter threads reuses one connection pool, has a
 two-second request deadline, rejects replies larger than 64 KiB, and ignores
 proxy settings and redirects. A periodic metric reader aggregates data in
-memory and the trace batch queue holds at most 64 spans. The daemon sets
+memory. Each active trace batch queue holds at most 64 spans. The daemon sets
 cumulative temporality, batch size, sampling and span limits explicitly so
 ambient SDK settings cannot discard events or links. The branch does not
 add a retry queue or send data through the local diagnostic log.
@@ -121,6 +124,20 @@ contents stay local. A scan that never runs leaves its result gauges absent.
 
 ## Daemon-only channel traces
 
+Channel tracing defaults to off, even with a working metrics endpoint. To
+enable it for all sessions, atomically place a regular file named
+`channel-tracing` containing `on` beside `resource-telemetry-endpoint`
+under the daemon state root. Remove it or replace its contents with `off`
+to disable it. The same worker reads both files at startup and every five
+seconds. Neither switch needs a rebuild or restart.
+
+The switch accepts lowercase `on` and `off` with surrounding whitespace.
+Unreadable files, symlinks, non-regular files, files over 1024 bytes and
+other values disable channel tracing. A continuous rejection produces one
+`telemetry.channel_tracing` diagnostic with outcome `rejected` and no file
+contents. A missing switch is normal. Resource sampling, counter totals and
+the resource span queue continue across switch changes.
+
 The `bkprd.channels` scope follows sampled authenticated posts from native
 admission through dispatch, durable commit or receipt replay, and the reply
 write. `native_authenticated` follows registered user or managed launch
@@ -136,17 +153,23 @@ claims become span candidates. Unlinked wake observations therefore do not
 count as rate-limited spans.
 The session store retains those relationships in memory for up to five minutes
 and reclaims them on demand, with caps of 256 producer entries and 128 claims.
-Endpoint changes start a new tracing generation. Existing diagnostics can
-carry the trace ID of a sampled operation they describe.
+Enabling tracing or changing endpoints starts a new tracing generation.
+Existing diagnostics can carry the trace ID of a sampled operation they describe.
 
 The daemon selects up to 16 channel spans per five-second sampling interval.
 Posts, claims and outcomes share this budget. Sampling a post does not
 reserve capacity for any later wake.
-The selected spans share the bounded SDK queue with resource collection.
+Channel tracing uses a separate bounded SDK queue while enabled and shares
+the HTTP connection pool with resource collection. Disabling closes the
+channel export gate and discards queued spans. A request that passed the
+last gate just before HTTP submission can still reach the collector within
+its two-second deadline. Resource sampling continues without waiting for
+that request. Re-enabling tracing starts with fresh post and wake links.
 Use these counters to estimate volume and compare with the receiver.
 
 - `bkpr.channel.trace.observations` counts natively authenticated post attempts and
-  durable wake claims and settlements before sampling.
+  durable wake claims and settlements before sampling, including when
+  channel tracing is off and metrics are on.
 - `bkpr.channel.trace.spans` counts selected spans and candidates omitted
   by the interval budget.
 - `bkpr.channel.trace.exports` counts channel spans in successful and

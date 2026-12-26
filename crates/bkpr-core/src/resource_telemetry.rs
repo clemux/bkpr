@@ -282,11 +282,9 @@ impl Measurements {
         self.output_bytes.load(Relaxed)
     }
 
-    /// Create fresh counters and a tracer. Renew the first interval's budget before publication.
-    pub fn with_channel_tracer(tracer: opentelemetry::global::BoxedTracer) -> Self {
-        let mut measurements = Self::default();
-        measurements.channel_tracing.tracer = Some(tracer);
-        measurements
+    /// Begin a fresh channel tracing generation or disable it, preserving cumulative metrics.
+    pub fn set_channel_tracer(&self, tracer: Option<opentelemetry::global::BoxedTracer>) {
+        self.channel_tracing.set_tracer(tracer);
     }
 
     /// Open the channel span budget for the next export interval.

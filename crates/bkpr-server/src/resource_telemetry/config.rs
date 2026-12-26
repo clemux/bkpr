@@ -9,6 +9,7 @@ use std::{
 use url::{Host, Url};
 
 pub(super) const FILE_NAME: &str = "resource-telemetry-endpoint";
+const CHANNEL_TRACING: &str = "channel-tracing";
 
 pub(super) fn is_sandbox(root: &Path) -> bool {
     let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
@@ -19,23 +20,36 @@ pub(super) fn is_sandbox(root: &Path) -> bool {
             .is_ok_and(|metadata| metadata.is_file())
 }
 
-pub(super) fn read_endpoint(root: &Path) -> Result<Option<Url>> {
+fn read_setting(root: &Path, name: &str) -> Result<Option<String>> {
     let opened = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(root.join(FILE_NAME));
+        .open(root.join(name));
     let file = match opened {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("opening resource telemetry configuration"),
     };
-    ensure!(
-        file.metadata()?.is_file(),
-        "{FILE_NAME} must be a regular file"
-    );
+    ensure!(file.metadata()?.is_file(), "{name} must be a regular file");
     let mut config = String::new();
     file.take(1025).read_to_string(&mut config)?;
-    ensure!(config.len() <= 1024, "{FILE_NAME} exceeds 1024 bytes");
+    ensure!(config.len() <= 1024, "{name} exceeds 1024 bytes");
+    Ok(Some(config))
+}
+
+pub(super) fn read_channel_tracing(root: &Path) -> Result<bool> {
+    let setting = read_setting(root, CHANNEL_TRACING)?;
+    match setting.as_deref().map(str::trim) {
+        Some("on") => Ok(true),
+        None | Some("off") => Ok(false),
+        _ => anyhow::bail!("invalid channel tracing switch"),
+    }
+}
+
+pub(super) fn read_endpoint(root: &Path) -> Result<Option<Url>> {
+    let Some(config) = read_setting(root, FILE_NAME)? else {
+        return Ok(None);
+    };
     let endpoint =
         Url::parse(config.trim()).map_err(|_| anyhow::anyhow!("invalid OTLP base URL"))?;
     ensure!(
@@ -58,6 +72,28 @@ pub(super) fn read_endpoint(root: &Path) -> Result<Option<Url>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn channel_tracing_needs_its_own_explicit_opt_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join(CHANNEL_TRACING);
+        fs::write(root.join(FILE_NAME), "http://127.0.0.1:14318").unwrap();
+        assert!(!read_channel_tracing(root).unwrap());
+        fs::write(&path, "on\n").unwrap();
+        assert!(read_channel_tracing(root).unwrap());
+        fs::write(&path, "off\n").unwrap();
+        assert!(!read_channel_tracing(root).unwrap());
+        for invalid in ["", "ON", "on\noff", "true"] {
+            fs::write(&path, invalid).unwrap();
+            assert!(read_channel_tracing(root).is_err());
+        }
+        fs::remove_file(&path).unwrap();
+        fs::write(root.join("elsewhere"), "on").unwrap();
+        symlink("elsewhere", &path).unwrap();
+        assert!(read_channel_tracing(root).is_err());
+        assert!(read_endpoint(root).unwrap().is_some());
+    }
 
     #[test]
     fn only_a_bounded_regular_endpoint_file_can_enable_export() {

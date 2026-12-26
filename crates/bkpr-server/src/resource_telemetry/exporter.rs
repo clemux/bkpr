@@ -26,6 +26,13 @@ pub(super) struct Http {
 }
 
 impl Http {
+    pub(super) fn with_gate(&self, active: Arc<AtomicBool>) -> Self {
+        Self {
+            active,
+            ..self.clone()
+        }
+    }
+
     pub(super) fn new(timeout: Duration, active: Arc<AtomicBool>) -> Result<Self, reqwest::Error> {
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
@@ -116,10 +123,7 @@ impl<E> fmt::Debug for Exporter<E> {
 impl<E: SpanExporter> SpanExporter for Exporter<E> {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
         if self.active.load(Ordering::Acquire) {
-            let count = batch
-                .iter()
-                .filter(|span| span.instrumentation_scope.name() == super::CHANNEL_TRACE_SCOPE)
-                .count() as u64;
+            let count = batch.len() as u64;
             let result = self.inner.export(batch).await;
             if let Some(counts) = &self.channel_counts {
                 let counter = if result.is_ok() {

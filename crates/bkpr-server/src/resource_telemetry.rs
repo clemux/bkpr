@@ -92,6 +92,7 @@ fn supervise(
     let mut active: Option<(Url, Telemetry)> = None;
     let mut reported_config_error = false;
     let mut reported_export_error = None;
+    let mut channel_state = "disabled";
     while !signals.stopping.load(Ordering::Acquire) {
         if Instant::now() >= next_config_poll {
             next_config_poll = Instant::now() + INTERVAL;
@@ -131,6 +132,16 @@ fn supervise(
                     }
                 }
             }
+            let switch = config::read_channel_tracing(root);
+            let state = match active.as_mut() {
+                Some((_, telemetry)) => telemetry.configure_channels(switch),
+                None if switch.is_err() => "rejected",
+                None => "disabled",
+            };
+            if state != channel_state {
+                diagnostics::record("telemetry.channel_tracing", None, state);
+                channel_state = state;
+            }
         }
         if let Some((_, telemetry)) = &mut active
             && Instant::now() >= next_sample
@@ -161,6 +172,8 @@ struct Telemetry {
     // off the host shutdown path.
     metrics: SdkMeterProvider,
     traces: SdkTracerProvider,
+    trace_sink: TraceSink,
+    channels: Option<(Arc<AtomicBool>, SdkTracerProvider)>,
     exporting: Arc<AtomicBool>,
     measurements: Arc<Measurements>,
     scans: ScanMetrics,
@@ -223,13 +236,6 @@ impl Telemetry {
             .with_http_client(client.clone())
             .with_timeout(TIMEOUT)
             .build()?;
-        let span_exporter = opentelemetry_otlp::SpanExporter::builder()
-            .with_http()
-            .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
-            .with_endpoint(endpoint("traces"))
-            .with_http_client(client)
-            .with_timeout(TIMEOUT)
-            .build()?;
         let revision = option_env!("BKPR_RESOURCE_BUILD_REVISION").unwrap_or("local");
         let instance = instance.to_owned();
         let resource = Resource::builder_empty()
@@ -258,27 +264,14 @@ impl Telemetry {
             )
             .build();
         let channel_exports = Arc::new(exporter::ChannelExports::default());
-        let processor = BatchSpanProcessor::builder(
-            exporter::Exporter::new(span_exporter, exporting.clone())
-                .with_channel_counts(channel_exports.clone()),
-        )
-        .with_batch_config(
-            BatchConfigBuilder::default()
-                .with_max_queue_size(SPAN_QUEUE_SIZE)
-                .with_max_export_batch_size(SPAN_QUEUE_SIZE)
-                .with_scheduled_delay(Duration::from_secs(1))
-                .build(),
-        )
-        .build();
-        let traces = SdkTracerProvider::builder()
-            .with_resource(resource)
-            .with_sampler(Sampler::AlwaysOn)
-            .with_span_limits(SpanLimits::default())
-            .with_span_processor(processor)
-            .build();
-        let measurements = Arc::new(Measurements::with_channel_tracer(BoxedTracer::new(
-            Box::new(traces.tracer(CHANNEL_TRACE_SCOPE)),
-        )));
+        let trace_sink = TraceSink {
+            endpoint: endpoint("traces"),
+            resource,
+            client,
+            channel_exports: channel_exports.clone(),
+        };
+        let traces = trace_sink.provider(exporting.clone(), false)?;
+        let measurements = Arc::new(Measurements::default());
         let meter = metrics.meter("bkprd.resource");
         let channel_span_budget = meter
             .u64_observable_counter("bkpr.channel.trace.spans")
@@ -294,6 +287,8 @@ impl Telemetry {
         Ok(Self {
             metrics,
             traces,
+            trace_sink,
+            channels: None,
             exporting,
             measurements: measurements.clone(),
             scans: ScanMetrics::new(&meter, measurements.clone()),
@@ -362,8 +357,39 @@ impl Telemetry {
         })
     }
 
+    fn configure_channels(&mut self, switch: Result<bool>) -> &'static str {
+        if !matches!(switch, Ok(true)) {
+            self.stop_channels();
+            return if switch.is_err() {
+                "rejected"
+            } else {
+                "disabled"
+            };
+        }
+        if self.channels.is_some() {
+            self.measurements.renew_channel_span_budget();
+        } else {
+            let gate = Arc::new(AtomicBool::new(true));
+            let Ok(provider) = self.trace_sink.provider(gate.clone(), true) else {
+                return "export_unavailable";
+            };
+            let tracer = BoxedTracer::new(Box::new(provider.tracer(CHANNEL_TRACE_SCOPE)));
+            self.measurements.set_channel_tracer(Some(tracer));
+            self.channels = Some((gate, provider));
+        }
+        "enabled"
+    }
+
+    fn stop_channels(&mut self) {
+        if let Some((gate, provider)) = self.channels.take() {
+            gate.store(false, Ordering::Release);
+            self.measurements.set_channel_tracer(None);
+            // The batch worker can finish an admitted HTTP request without delaying resource sampling.
+            let _ = provider.shutdown_with_timeout(Duration::ZERO);
+        }
+    }
+
     fn sample(&mut self) {
-        self.measurements.renew_channel_span_budget();
         let start = Instant::now();
         let mut span = self
             .traces
@@ -608,10 +634,49 @@ impl SpawnMetrics {
     }
 }
 
+struct TraceSink {
+    endpoint: String,
+    resource: Resource,
+    client: exporter::Http,
+    channel_exports: Arc<exporter::ChannelExports>,
+}
+
+impl TraceSink {
+    fn provider(&self, gate: Arc<AtomicBool>, channels: bool) -> Result<SdkTracerProvider> {
+        let span_exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+            .with_endpoint(self.endpoint.clone())
+            .with_http_client(self.client.with_gate(gate.clone()))
+            .with_timeout(TIMEOUT)
+            .build()?;
+        let mut exporter = exporter::Exporter::new(span_exporter, gate);
+        if channels {
+            exporter = exporter.with_channel_counts(self.channel_exports.clone());
+        }
+        let processor = BatchSpanProcessor::builder(exporter)
+            .with_batch_config(
+                BatchConfigBuilder::default()
+                    .with_max_queue_size(SPAN_QUEUE_SIZE)
+                    .with_max_export_batch_size(SPAN_QUEUE_SIZE)
+                    .with_scheduled_delay(Duration::from_secs(1))
+                    .build(),
+            )
+            .build();
+        Ok(SdkTracerProvider::builder()
+            .with_resource(self.resource.clone())
+            .with_sampler(Sampler::AlwaysOn)
+            .with_span_limits(SpanLimits::default())
+            .with_span_processor(processor)
+            .build())
+    }
+}
+
 impl Drop for Telemetry {
     fn drop(&mut self) {
         self.exporting.store(false, Ordering::Release);
         resource_telemetry::set_active(None);
+        self.stop_channels();
         let _ = self.metrics.shutdown_with_timeout(TIMEOUT);
         let _ = self.traces.shutdown_with_timeout(TIMEOUT);
         diagnostics::record("telemetry.endpoint", None, "disabled");

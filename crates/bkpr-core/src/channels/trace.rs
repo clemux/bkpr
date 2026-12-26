@@ -105,7 +105,10 @@ impl WakeLinks {
         messages: impl Iterator<Item = &'a MessageId>,
         pending_count: u32,
     ) {
-        if !self.admit(tracing.generation()) || self.producers.is_empty() {
+        let Some(generation) = tracing.generation() else {
+            return;
+        };
+        if !self.admit(generation) || self.producers.is_empty() {
             return;
         }
         prune(&mut self.claims);
@@ -114,6 +117,7 @@ impl WakeLinks {
             return;
         }
         let Some(mut span) = tracing.start(
+            generation,
             "channel.wake.claim",
             SystemTime::now(),
             SpanKind::Internal,
@@ -170,13 +174,17 @@ impl WakeLinks {
         (launch, receiver, batch, generation): (&str, &str, &str, u64),
         outcome: &str,
     ) {
-        if !self.admit(tracing.generation()) || self.claims.is_empty() {
+        let Some(export_generation) = tracing.generation() else {
+            return;
+        };
+        if !self.admit(export_generation) || self.claims.is_empty() {
             return;
         }
         let Some(claim) = self.take_claim((launch, receiver, batch, generation)) else {
             return;
         };
         let Some(mut span) = tracing.start(
+            export_generation,
             "channel.wake.outcome",
             SystemTime::now(),
             SpanKind::Internal,
@@ -194,7 +202,7 @@ impl WakeLinks {
         span.set_attribute(KeyValue::new("bkpr.wake.outcome", outcome));
         if outcome != "expired" {
             crate::channel_tracing::wake_diagnostic(
-                tracing.generation(),
+                export_generation,
                 span.span_context().trace_id().to_bytes(),
             );
         }

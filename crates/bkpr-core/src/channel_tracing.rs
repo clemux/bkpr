@@ -1,6 +1,7 @@
 //! Sampled native post and wake observations for the local daemon experiment.
 
 use crate::resource_telemetry::{self, Measurements};
+use arc_swap::ArcSwapOption;
 use opentelemetry::{
     Context,
     global::{BoxedSpan, BoxedTracer},
@@ -18,10 +19,15 @@ use std::{
 const INTERVAL_BUDGET: u64 = 16;
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) struct Tracing {
+struct ChannelTracer {
     generation: u64,
-    pub(crate) tracer: Option<BoxedTracer>,
+    tracer: BoxedTracer,
     remaining: AtomicU64,
+}
+
+#[derive(Default)]
+pub(crate) struct Tracing {
+    current: ArcSwapOption<ChannelTracer>,
     sampled: AtomicU64,
     limited: AtomicU64,
     observed: [AtomicU64; 3],
@@ -34,26 +40,25 @@ pub(crate) enum Observation {
     WakeOutcome,
 }
 
-impl Default for Tracing {
-    fn default() -> Self {
-        Self {
-            generation: NEXT_GENERATION.fetch_add(1, Relaxed),
-            tracer: None,
-            remaining: AtomicU64::new(0),
-            sampled: AtomicU64::new(0),
-            limited: AtomicU64::new(0),
-            observed: [const { AtomicU64::new(0) }; 3],
-        }
-    }
-}
-
 impl Tracing {
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
+    pub(crate) fn set_tracer(&self, tracer: Option<BoxedTracer>) {
+        self.current.store(tracer.map(|tracer| {
+            Arc::new(ChannelTracer {
+                generation: NEXT_GENERATION.fetch_add(1, Relaxed),
+                tracer,
+                remaining: AtomicU64::new(INTERVAL_BUDGET),
+            })
+        }));
+    }
+
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.current.load().as_ref().map(|t| t.generation)
     }
 
     pub(crate) fn reset_budget(&self) {
-        self.remaining.store(INTERVAL_BUDGET, Relaxed);
+        if let Some(current) = self.current.load().as_ref() {
+            current.remaining.store(INTERVAL_BUDGET, Relaxed);
+        }
     }
 
     pub(crate) fn counters(&self) -> [u64; 2] {
@@ -77,13 +82,15 @@ impl Tracing {
 
     pub(crate) fn start(
         &self,
+        generation: u64,
         name: &'static str,
         started_at: SystemTime,
         kind: SpanKind,
         parent: &Context,
     ) -> Option<BoxedSpan> {
-        let tracer = self.tracer.as_ref()?;
-        if self
+        let current = self.current.load();
+        let current = current.as_ref().filter(|t| t.generation == generation)?;
+        if current
             .remaining
             .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
             .is_err()
@@ -91,6 +98,7 @@ impl Tracing {
             self.limited.fetch_add(1, Relaxed);
             return None;
         }
+        let tracer = &current.tracer;
         let span = tracer
             .span_builder(name)
             .with_kind(kind)
@@ -112,11 +120,20 @@ thread_local! {
 
 struct Post {
     measurements: Arc<Measurements>,
+    generation: Option<u64>,
     operation: &'static str,
     admitted_at: SystemTime,
     dispatched_at: Option<SystemTime>,
     authenticated: bool,
     span: Option<BoxedSpan>,
+}
+
+impl Post {
+    fn is_current(&self) -> bool {
+        self.generation.is_some()
+            && self.generation == self.measurements.channel_tracing.generation()
+            && resource_telemetry::is_active(&self.measurements)
+    }
 }
 
 #[must_use]
@@ -127,6 +144,7 @@ impl PostScope {
         REQUEST.with_borrow_mut(|current| {
             debug_assert!(current.is_none(), "one native request per trace scope");
             *current = Some(Post {
+                generation: measurements.channel_tracing.generation(),
                 measurements,
                 operation,
                 admitted_at: SystemTime::now(),
@@ -151,12 +169,12 @@ impl PostScope {
     }
 
     fn end(outcome: &'static str) -> Option<(&'static str, [u8; 16])> {
-        let post = REQUEST.with_borrow_mut(Option::take)?;
-        let mut span = post.span?;
+        let mut post = REQUEST.with_borrow_mut(Option::take)?;
+        let mut span = post.span.take()?;
         let trace_id = span.span_context().trace_id().to_bytes();
         span.add_event(outcome, Vec::new());
         span.end();
-        resource_telemetry::is_active(&post.measurements).then_some((post.operation, trace_id))
+        post.is_current().then_some((post.operation, trace_id))
     }
 }
 
@@ -182,7 +200,11 @@ pub(crate) fn native_authenticated_post() {
         post.measurements
             .channel_tracing
             .observe(Observation::Post, 1);
+        let Some(generation) = post.generation else {
+            return;
+        };
         let Some(mut span) = post.measurements.channel_tracing.start(
+            generation,
             post.operation,
             post.admitted_at,
             SpanKind::Server,
@@ -213,15 +235,12 @@ pub(crate) fn committed_post() -> Option<(u64, SpanContext)> {
     }
     REQUEST.with_borrow_mut(|current| {
         let post = current.as_mut()?;
-        let span = post.span.as_mut()?;
-        span.add_event("committed", Vec::new());
-        if !resource_telemetry::is_active(&post.measurements) {
+        if !post.is_current() {
             return None;
         }
-        Some((
-            post.measurements.channel_tracing.generation(),
-            span.span_context().clone(),
-        ))
+        let span = post.span.as_mut()?;
+        span.add_event("committed", Vec::new());
+        Some((post.generation?, span.span_context().clone()))
     })
 }
 
@@ -238,5 +257,5 @@ pub(crate) fn wake_diagnostic(generation: u64, trace_id: [u8; 16]) {
 pub(crate) fn take_wake_diagnostic() -> Option<[u8; 16]> {
     let (generation, trace_id) = WAKE_TRACE_ID.take()?;
     let measurements = resource_telemetry::active()?;
-    (measurements.channel_tracing.generation() == generation).then_some(trace_id)
+    (measurements.channel_tracing.generation() == Some(generation)).then_some(trace_id)
 }

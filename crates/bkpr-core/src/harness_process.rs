@@ -31,6 +31,8 @@ pub(crate) use platform::{cwd, process};
 #[cfg(target_os = "linux")]
 pub(crate) use platform::{launch_in_pane, ownership_snapshot, pane_snapshot, snapshot};
 mod sampler;
+#[cfg(target_os = "linux")]
+pub(crate) use sampler::recent_ownership_table;
 pub(crate) use sampler::{ObservationLease, fresh_snapshot};
 
 /// Read only the kernel parent PID, including for ancestors owned by another UID.

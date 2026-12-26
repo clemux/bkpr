@@ -1319,6 +1319,113 @@ fn unmanaged_launch_observation_publishes_selector_and_durable_integration_once(
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn recent_ownership_table_confirms_programs_but_never_withdraws_them() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    registry
+        .configure_harnesses(&fixture.socket, &std::env::current_exe().unwrap())
+        .unwrap();
+    registry
+        .inner
+        .observer_started
+        .store(true, Ordering::Release);
+    let binary = fixture.home.join("claude");
+    fs::copy("/bin/sh", &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    registry
+        .request(Request::new(Operation::PaneSpawn {
+            workspace_id: None,
+            window_id: None,
+            expected_revision: None,
+            panes: vec![PaneSpawnEntry {
+                reference: "pane".into(),
+                spec: PaneSpawnSpec {
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        format!("{} -c 'IFS= read -r hold'; :", binary.display()),
+                    ],
+                    cwd: fixture.home.clone(),
+                    home: fixture.home.clone(),
+                    title: None,
+                    isolated_environment: true,
+                    size: Size {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                },
+            }],
+            layout: None,
+        }))
+        .unwrap();
+    let facts = || {
+        let pane = registry.snapshot().unwrap().panes.remove(0);
+        (pane.foreground_cwd, pane.harness)
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !facts().1.is_some_and(|h| h.integration_resolved) {
+        assert!(Instant::now() < deadline, "harness was not observed");
+        registry.observe_processes();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let known = facts();
+    let program = known.1.as_ref().unwrap().pid as i32;
+    let root = registry.running_panes()[0].2.pid;
+    assert_ne!(program, root);
+    let scans = |table: &HashMap<i32, Process>| {
+        let count = std::cell::Cell::new(0);
+        registry.observe_processes_with_options(
+            Some(Arc::new(table.clone())),
+            |panes| {
+                count.set(count.get() + 1);
+                Registry::scan_panes(panes)
+            },
+            true,
+        );
+        assert_eq!(facts(), known);
+        count.get()
+    };
+    let current = proc::snapshot().unwrap();
+    assert_eq!(scans(&current), 0, "a current table needs no second scan");
+
+    let altered = |change: &dyn Fn(&mut HashMap<i32, Process>)| {
+        let mut table = current.clone();
+        change(&mut table);
+        table
+    };
+    for (reason, table) in [
+        ("older than the pane", HashMap::new()),
+        (
+            "older than the program",
+            altered(&|t| {
+                t.remove(&program);
+            }),
+        ),
+        (
+            "root PID used again",
+            altered(&|t| t.get_mut(&root).unwrap().identity.push_str(":other")),
+        ),
+        (
+            "program PID used again",
+            altered(&|t| t.get_mut(&program).unwrap().identity.push_str(":other")),
+        ),
+        (
+            "foreground job changed",
+            altered(&|t| {
+                for pid in [root, program] {
+                    t.get_mut(&pid).unwrap().foreground += 1;
+                }
+            }),
+        ),
+    ] {
+        assert_eq!(scans(&table), 1, "{reason}: a fresh scan must decide");
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[path = "channel_tests.rs"]
 mod channel_tests;
 

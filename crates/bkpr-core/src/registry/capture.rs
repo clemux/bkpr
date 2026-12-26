@@ -7,6 +7,16 @@ use crate::{
 use std::{collections::HashMap, sync::atomic::Ordering, thread};
 mod native_status;
 
+/// What a process table can prove about a pane's foreground program.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    /// Read some time ago for another purpose: confirms, never withdraws.
+    Recent,
+    /// Read now, but may omit processes: cannot withdraw a harness.
+    Scoped,
+    Full,
+}
+
 fn observation_resolved(
     observation: &mut IntegrationObservation,
 ) -> (Option<String>, Option<bool>, bool) {
@@ -771,7 +781,7 @@ impl Registry {
         harness: Option<HarnessInfo>,
         expected_capture_version: Option<u64>,
     ) -> Result<()> {
-        self.publish_process_facts(id, pane, cwd, harness, expected_capture_version, false)
+        self.publish_process_facts(id, pane, cwd, harness, expected_capture_version, View::Full)
             .map(|_| ())
     }
 
@@ -783,8 +793,13 @@ impl Registry {
         cwd: Option<PathBuf>,
         mut harness: Option<HarnessInfo>,
         expected_capture_version: Option<u64>,
-        scoped: bool,
+        view: View,
     ) -> Result<bool> {
+        // The pane may be newer than a recent table, or its program may have changed since.
+        // A program is only published after its whole lineage has been read again.
+        if view == View::Recent && cwd.is_none() {
+            return Ok(false);
+        }
         let _transaction = self.inner.transaction.lock().unwrap();
         let mut notification_capture = pane.shared.notification_capture.lock().unwrap();
         let mut state = self.inner.state.lock().unwrap();
@@ -844,7 +859,7 @@ impl Registry {
                 super::notification_capture::managed_authority(h.managed.as_ref()),
             )
         });
-        if scoped && notification_changed && info.harness.is_some() {
+        if view != View::Full && notification_changed && info.harness.is_some() {
             return Ok(false);
         }
         if let Some(cwd) = cwd.as_deref() {
@@ -993,7 +1008,7 @@ impl Registry {
                         }
                     }
                     if std::time::Instant::now() >= next_process {
-                        registry.observe_processes();
+                        registry.observe_processes_periodically();
                         let _ = registry.flush_directories();
                         next_process = std::time::Instant::now() + Duration::from_millis(200);
                     }
@@ -1065,24 +1080,32 @@ impl Registry {
             }
         }
     }
+    /// Discover from the ownership sampler's last table where it is conclusive,
+    /// so that an unchanged workspace needs one descendant scan rather than two.
+    fn observe_processes_periodically(&self) {
+        #[cfg(target_os = "linux")]
+        let recent = proc::recent_ownership_table();
+        #[cfg(not(target_os = "linux"))]
+        let recent = None;
+        self.observe_processes_with_options(recent, Self::scan_panes, true);
+    }
+    #[cfg(test)]
     pub(super) fn observe_processes(&self) {
-        self.observe_processes_with_options(
-            |panes| {
-                #[cfg(target_os = "linux")]
-                return proc::pane_snapshot(panes.iter().map(|(_, _, root)| root)).ok();
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = panes;
-                    None
-                }
-            },
-            true,
-        );
+        self.observe_processes_with_options(None, Self::scan_panes, true);
+    }
+    fn scan_panes(panes: &[(String, Pane, Process)]) -> Option<HashMap<i32, Process>> {
+        #[cfg(target_os = "linux")]
+        return proc::pane_snapshot(panes.iter().map(|(_, _, root)| root)).ok();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = panes;
+            None
+        }
     }
 
     /// Observe recovery directories from a full process snapshot before termination.
     pub(super) fn checkpoint_processes(&self) {
-        self.observe_processes_with_options(|_| None, false);
+        self.observe_processes_with_options(None, |_| None, false);
     }
 
     #[cfg(test)]
@@ -1090,11 +1113,12 @@ impl Registry {
         &self,
         scoped_snapshot: impl FnOnce(&[(String, Pane, Process)]) -> Option<HashMap<i32, Process>>,
     ) {
-        self.observe_processes_with_options(scoped_snapshot, true);
+        self.observe_processes_with_options(None, scoped_snapshot, true);
     }
 
     fn observe_processes_with_options(
         &self,
+        recent: Option<Arc<HashMap<i32, Process>>>,
         scoped_snapshot: impl FnOnce(&[(String, Pane, Process)]) -> Option<HashMap<i32, Process>>,
         probe_integration: bool,
     ) {
@@ -1114,9 +1138,13 @@ impl Registry {
                 let _ = self.publish_facts(id, pane, None, None, Some(version));
             }
         };
-        let scoped = scoped_snapshot(&panes);
+        let mut scoped_snapshot = Some(scoped_snapshot);
+        let mut scan = || scoped_snapshot.take().and_then(|scan| scan(&panes));
+        let scoped = if recent.is_none() { scan() } else { None };
         let shared;
-        let table: &HashMap<i32, Process> = if let Some(table) = &scoped {
+        let table: &HashMap<i32, Process> = if let Some(table) = &recent {
+            table
+        } else if let Some(table) = &scoped {
             table
         } else {
             shared = match proc::fresh_snapshot() {
@@ -1172,23 +1200,33 @@ impl Registry {
             self.inner.channels.reconcile_retired_work();
             self.role_launches_changed();
         }
-        if !self.publish_process_sample(
-            &panes,
-            &valid_launches,
-            table,
-            version,
-            scoped.is_some(),
-            probe_integration,
-        ) && let Ok(full) = proc::fresh_snapshot()
-        {
+        let view = if recent.is_some() {
+            View::Recent
+        } else if scoped.is_some() {
+            View::Scoped
+        } else {
+            View::Full
+        };
+        let publish = |table: &HashMap<i32, Process>, view| {
             self.publish_process_sample(
                 &panes,
                 &valid_launches,
-                &full,
+                table,
                 version,
-                false,
+                view,
                 probe_integration,
-            );
+            )
+        };
+        let mut settled = publish(table, view);
+        // Anything a recent table cannot settle gets the scan it stood in for.
+        if !settled
+            && view == View::Recent
+            && let Some(table) = scan()
+        {
+            settled = publish(&table, View::Scoped);
+        }
+        if !settled && let Ok(full) = proc::fresh_snapshot() {
+            publish(&full, View::Full);
         }
     }
 
@@ -1198,7 +1236,7 @@ impl Registry {
         valid_launches: &[Launch],
         table: &HashMap<i32, Process>,
         version: u64,
-        scoped: bool,
+        view: View,
         probe_integration: bool,
     ) -> bool {
         let mut foreground: HashMap<u64, Vec<&Process>> = HashMap::new();
@@ -1211,7 +1249,7 @@ impl Registry {
         let mut kinds = HashMap::new();
         for (id, pane, root) in panes {
             let publish = |cwd, harness| {
-                self.publish_process_facts(id, pane, cwd, harness, Some(version), scoped)
+                self.publish_process_facts(id, pane, cwd, harness, Some(version), view)
                     .unwrap_or(true)
             };
             let Some(current_root) = table

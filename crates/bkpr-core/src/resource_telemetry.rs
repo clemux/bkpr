@@ -74,12 +74,16 @@ pub fn set_active(measurements: Option<Arc<Measurements>>) {
     }
 }
 
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Relaxed)
+}
+
 pub(crate) fn active() -> Option<Arc<Measurements>> {
-    ENABLED.load(Relaxed).then(|| ACTIVE.load_full()).flatten()
+    enabled().then(|| ACTIVE.load_full()).flatten()
 }
 
 pub(crate) fn is_active(expected: &Arc<Measurements>) -> bool {
-    ENABLED.load(Relaxed)
+    enabled()
         && ACTIVE
             .load()
             .as_ref()
@@ -87,7 +91,7 @@ pub(crate) fn is_active(expected: &Arc<Measurements>) -> bool {
 }
 
 pub(crate) fn record(update: impl FnOnce(&Measurements)) {
-    if ENABLED.load(Relaxed)
+    if enabled()
         && let Some(measurements) = ACTIVE.load().as_ref()
     {
         update(measurements);
@@ -278,7 +282,7 @@ impl Measurements {
         self.output_bytes.load(Relaxed)
     }
 
-    /// Create fresh counters and attach a channel tracer for this generation.
+    /// Create fresh counters and a tracer. Renew the first interval's budget before publication.
     pub fn with_channel_tracer(tracer: opentelemetry::global::BoxedTracer) -> Self {
         let mut measurements = Self::default();
         measurements.channel_tracing.tracer = Some(tracer);

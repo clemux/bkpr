@@ -84,13 +84,13 @@ impl Store {
         available_wake_capacity(&self.connection)
     }
 
-    pub(super) fn reclaim_wake_capacity(
+    pub(in crate::channels) fn reclaim_wake_capacity(
         &mut self,
         binding_live: &dyn Fn(&str, u64) -> bool,
     ) -> Result<usize> {
         self.report_role_archives()?;
         let tx = self.connection.transaction()?;
-        tx.execute(
+        let mut _retired = tx.execute(
             "UPDATE channel_batches SET outcome='unknown' WHERE outcome IS NULL
                AND deadline <= unixepoch('subsec') * 1000",
             [],
@@ -117,11 +117,13 @@ impl Store {
             )?;
             for entry in retired {
                 work.execute(params![entry.0, entry.1])?;
-                batches.execute(params![entry.0, entry.1])?;
+                _retired += batches.execute(params![entry.0, entry.1])?;
             }
         }
         let available = available_wake_capacity(&tx)?;
         tx.commit()?;
+        #[cfg(feature = "resource-telemetry")]
+        crate::channel_tracing::retired_wake_outcomes(_retired);
         Ok(available)
     }
 
@@ -177,7 +179,7 @@ impl Store {
             .rev()
             .find(|item| item.addressed)
             .map(|item| item.id.as_ref());
-        tx.execute(
+        let _superseded = tx.execute(
             "UPDATE channel_batches SET outcome='unknown' WHERE outcome IS NULL AND revoked=0 AND launch_id=?1",
             [launch],
         )?;
@@ -203,7 +205,11 @@ impl Store {
         #[cfg(feature = "resource-telemetry")]
         if let Some(measurements) = crate::resource_telemetry::active() {
             let tracing = &measurements.channel_tracing;
-            tracing.observe(crate::channel_tracing::Observation::WakeClaim);
+            tracing.observe(
+                crate::channel_tracing::Observation::WakeOutcome,
+                _superseded,
+            );
+            tracing.observe(crate::channel_tracing::Observation::WakeClaim, 1);
             if let Some(links) = &mut self.wake_links {
                 links.claimed(
                     tracing,
@@ -284,7 +290,7 @@ impl Store {
         #[cfg(feature = "resource-telemetry")]
         if let Some(measurements) = crate::resource_telemetry::active() {
             let tracing = &measurements.channel_tracing;
-            tracing.observe(crate::channel_tracing::Observation::WakeOutcome);
+            tracing.observe(crate::channel_tracing::Observation::WakeOutcome, 1);
             if let Some(links) = &mut self.wake_links {
                 links.settled(
                     tracing,

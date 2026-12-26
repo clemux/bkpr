@@ -1180,6 +1180,13 @@ impl Registry {
         support: wire::ReplySupport,
     ) -> Result<Payload> {
         self.admit_agent_callback(&mut launch, peer)?;
+        #[cfg(feature = "resource-telemetry")]
+        if matches!(
+            request,
+            AgentRequest::Channels { .. } | AgentRequest::ChannelDirectPost { .. }
+        ) {
+            crate::channel_tracing::native_authenticated_post();
+        }
         #[cfg(test)]
         self.inner.agents.wait_request_barrier(false);
         let request = match request {

@@ -1356,15 +1356,6 @@ impl Registry {
             | ChannelRequest::SetMembership { members, .. } => !members.is_empty(),
             _ => false,
         };
-        #[cfg(feature = "resource-telemetry")]
-        if matches!(
-            &request,
-            ChannelRequest::Post { .. }
-                | ChannelRequest::PostUser { .. }
-                | ChannelRequest::PostUserWithCoordinator { .. }
-        ) {
-            crate::channel_tracing::native_authenticated_post();
-        }
         let admit = |workspace_id: &str, roster: crate::channels::RosterScope<'_>| {
             ensure!(
                 workspace.as_deref().is_none_or(|own| own == workspace_id),

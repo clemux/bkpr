@@ -447,6 +447,8 @@ impl Registry {
                 };
 
                 Self::admit_user_client(&client)?;
+                #[cfg(feature = "resource-telemetry")]
+                crate::channel_tracing::native_authenticated_post();
                 let subscribe = matches!(&request, ChannelRequest::Subscribe { .. });
                 let reply = self.request_channels(request, &|| {
                     client.channel_connected(|| crate::transport::lifetime_connected(stream))

@@ -191,10 +191,6 @@ const ATTACHMENT_STAGING_SCHEMA: &str = "
     ) STRICT;
     INSERT INTO attachment_budget VALUES(1,0);";
 
-const RETIRE_OLD_WAKE_WORK: &str = "
-    UPDATE notification_work SET pending=0 WHERE pending=1 AND launch_id IS NOT NULL;
-    UPDATE channel_batches SET outcome='unknown' WHERE outcome IS NULL;";
-
 const WAKE_QUEUE_SCHEMA: &str = "
     ALTER TABLE channel_batches ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE notification_work ADD COLUMN enqueue_ordinal INTEGER NOT NULL DEFAULT 0;
@@ -432,7 +428,7 @@ impl Store {
         if version < STORE_VERSION {
             tx.pragma_update(None, "user_version", STORE_VERSION)?;
         }
-        if version != 0 {
+        let _retired = if version != 0 {
             // Recovery cannot restore a live grant. Report remaining archives
             // through the same catalog journal as an in-process revocation.
             tx.execute(
@@ -440,9 +436,20 @@ impl Store {
                 [],
             )?;
             // A new runtime cannot offer abandoned work; old queue rows need no order backfill.
-            tx.execute_batch(RETIRE_OLD_WAKE_WORK)?;
-        }
+            tx.execute(
+                "UPDATE notification_work SET pending=0 WHERE pending=1 AND launch_id IS NOT NULL",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE channel_batches SET outcome='unknown' WHERE outcome IS NULL",
+                [],
+            )?
+        } else {
+            0
+        };
         tx.commit()?;
+        #[cfg(feature = "resource-telemetry")]
+        crate::channel_tracing::retired_wake_outcomes(_retired);
         if version == 0 {
             directory.sync_all()?;
         }

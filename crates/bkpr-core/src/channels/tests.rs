@@ -1865,6 +1865,69 @@ fn wake_revocation_refunds_capacity_without_losing_exact_native_confirmation() {
     assert!(f.claim(&f.wake_claim("still-no-replay", 5)).is_none());
 }
 
+#[cfg(feature = "resource-telemetry")]
+#[test]
+fn wake_observations_count_only_committed_transitions_including_implicit_settlements() {
+    use crate::resource_telemetry::{Measurements, set_active};
+    use std::{process::Command, sync::Arc};
+
+    // Isolate the daemon-wide counters from concurrent channel fixtures.
+    const CHILD: &str = "BKPR_WAKE_OBSERVATIONS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let metrics = Arc::new(Measurements::default());
+    set_active(Some(metrics.clone()));
+    let counts = || {
+        let observations = metrics.channel_trace_observations();
+        let count = |key| observations.iter().find(|(k, _)| *k == key).unwrap().1;
+        (count("durable_wake_claim"), count("durable_wake_outcome"))
+    };
+    let f = Fixture::new();
+    let channel = f.wide(waking());
+    let claim = |id, generation, deadline| {
+        f.request(send(&channel, post(id))).unwrap();
+        f.claim(&ChannelClaim {
+            deadline,
+            ..f.wake_claim(id, generation)
+        })
+        .unwrap();
+    };
+    claim("first", 1, i64::MAX as u64);
+    let first = f.wake_claim("first", 1);
+    assert!(
+        f.settle(&first, "accepted", None, || anyhow::bail!("rollback"))
+            .is_err()
+    );
+    assert_eq!(counts(), (1, 0));
+    claim("replacement", 2, 0);
+    assert!(
+        !f.settle(&first, "accepted", None, || unreachable!())
+            .unwrap()
+    );
+    assert_eq!(counts(), (2, 1));
+    f.engine
+        .with_store(|store| store.reclaim_wake_capacity(&|_, _| true))
+        .unwrap();
+    assert_eq!(counts(), (2, 2));
+    claim("retired", 3, i64::MAX as u64);
+    f.engine
+        .with_store(|store| store.reclaim_wake_capacity(&|_, _| false))
+        .unwrap();
+    assert_eq!(counts(), (3, 3));
+    claim("abandoned", 4, i64::MAX as u64);
+    let f = f.reopen();
+    assert_eq!(f.wake_record("abandoned").1.as_deref(), Some("unknown"));
+    assert_eq!(counts(), (4, 4));
+}
+
 #[test]
 fn wake_native_outcomes_are_exact_durable_and_not_overwritten() {
     let f = Fixture::new();

@@ -116,18 +116,27 @@ contents stay local. A scan that never runs leaves its result gauges absent.
 
 The `bkprd.channels` scope follows sampled authenticated posts from native
 admission through dispatch, durable commit or receipt replay, and the reply
-write. `native_authenticated` describes the registered client or managed
-launch at ingress. Channel authorization and commit keep their own checks.
+write. `native_authenticated` follows registered user or managed launch
+admission, before channel validation and routing. Channel authorization and
+commit keep their own checks. System events do not produce post spans.
 A sampled wake claim links to the sampled commits that supplied its
-exact messages and binding. A recorded wake outcome is a child of its claim.
+exact messages and binding. Claim and outcome spans mark committed transitions.
+An exact native settlement can produce a child of its sampled claim. Expiry
+during reclamation, binding retirement, replacement and recovery count each
+batch settled as unknown, without inferring a native reply or emitting a child.
+Only claims with retained producer links and exact settlements with retained
+claims become span candidates. Unlinked wake observations therefore do not
+count as rate-limited spans.
 The session store retains those relationships in memory for up to five minutes
 and reclaims them on demand, with caps of 256 producer entries and 128 claims.
 Endpoint changes start a new tracing generation. Existing diagnostics can
 carry the trace ID of a sampled operation they describe.
 
 The daemon selects up to 16 channel spans per five-second sampling interval.
+Posts, claims and outcomes share this budget. Sampling a post does not
+reserve capacity for any later wake.
 The selected spans share the bounded SDK queue with resource collection.
-Use these counters to estimate volume and check the receiver:
+Use these counters to estimate volume and compare with the receiver.
 
 - `bkpr.channel.trace.observations` counts natively authenticated post attempts and
   durable wake claims and settlements before sampling.

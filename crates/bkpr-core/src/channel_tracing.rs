@@ -39,7 +39,7 @@ impl Default for Tracing {
         Self {
             generation: NEXT_GENERATION.fetch_add(1, Relaxed),
             tracer: None,
-            remaining: AtomicU64::new(INTERVAL_BUDGET),
+            remaining: AtomicU64::new(0),
             sampled: AtomicU64::new(0),
             limited: AtomicU64::new(0),
             observed: [const { AtomicU64::new(0) }; 3],
@@ -60,8 +60,10 @@ impl Tracing {
         [self.sampled.load(Relaxed), self.limited.load(Relaxed)]
     }
 
-    pub(crate) fn observe(&self, event: Observation) {
-        self.observed[event as usize].fetch_add(1, Relaxed);
+    pub(crate) fn observe(&self, event: Observation, count: usize) {
+        if count != 0 {
+            self.observed[event as usize].fetch_add(count as u64, Relaxed);
+        }
     }
 
     pub(crate) fn observations(&self) -> [(&'static str, u64); 3] {
@@ -165,6 +167,9 @@ impl Drop for PostScope {
 }
 
 pub(crate) fn native_authenticated_post() {
+    if !resource_telemetry::enabled() {
+        return;
+    }
     REQUEST.with_borrow_mut(|current| {
         let Some(post) = current.as_mut() else { return };
         let Some(dispatched_at) = post.dispatched_at else {
@@ -174,7 +179,9 @@ pub(crate) fn native_authenticated_post() {
             return;
         }
         post.authenticated = true;
-        post.measurements.channel_tracing.observe(Observation::Post);
+        post.measurements
+            .channel_tracing
+            .observe(Observation::Post, 1);
         let Some(mut span) = post.measurements.channel_tracing.start(
             post.operation,
             post.admitted_at,
@@ -190,6 +197,9 @@ pub(crate) fn native_authenticated_post() {
 }
 
 pub(crate) fn replayed_post() {
+    if !resource_telemetry::enabled() {
+        return;
+    }
     REQUEST.with_borrow_mut(|current| {
         if let Some(span) = current.as_mut().and_then(|post| post.span.as_mut()) {
             span.add_event("replayed", Vec::new());
@@ -198,6 +208,9 @@ pub(crate) fn replayed_post() {
 }
 
 pub(crate) fn committed_post() -> Option<(u64, SpanContext)> {
+    if !resource_telemetry::enabled() {
+        return None;
+    }
     REQUEST.with_borrow_mut(|current| {
         let post = current.as_mut()?;
         let span = post.span.as_mut()?;
@@ -210,6 +223,12 @@ pub(crate) fn committed_post() -> Option<(u64, SpanContext)> {
             span.span_context().clone(),
         ))
     })
+}
+
+pub(crate) fn retired_wake_outcomes(count: usize) {
+    if count != 0 {
+        resource_telemetry::record(|m| m.channel_tracing.observe(Observation::WakeOutcome, count));
+    }
 }
 
 pub(crate) fn wake_diagnostic(generation: u64, trace_id: [u8; 16]) {

@@ -200,7 +200,9 @@ fn thread_role(name: &[u8]) -> &'static str {
         b"bkpr-session" => "session",
         b"bkpr-diagnostic" => "diagnostics",
         b"bkpr-notificati" => "notifications",
-        b"bkpr-telemetry" | b"OpenTelemetry.M" | b"OpenTelemetry.T" => "telemetry",
+        b"bkpr-telemetry" | b"OpenTelemetry.M" | b"OpenTelemetry.T" | b"reqwest-interna" => {
+            "telemetry"
+        }
         _ => "other",
     }
 }

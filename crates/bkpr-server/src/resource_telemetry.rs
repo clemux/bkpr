@@ -3,7 +3,7 @@
 mod config;
 mod exporter;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use bkpr_core::{
     ci_telemetry::DiscoverySnapshot,
     diagnostics,
@@ -21,11 +21,10 @@ use opentelemetry::{
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::{
     Resource,
-    metrics::{PeriodicReader, SdkMeterProvider},
-    trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider},
+    metrics::{PeriodicReader, SdkMeterProvider, Temporality},
+    trace::{BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracerProvider, SpanLimits},
 };
 use std::{
-    io::{self, Write},
     path::Path,
     sync::{
         Arc,
@@ -40,10 +39,7 @@ use url::Url;
 const INTERVAL: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const CHANNEL_TRACE_SCOPE: &str = "bkprd.channels";
-
-fn report(message: &str) {
-    let _ = writeln!(io::stderr(), "bkprd: {message}");
-}
+const SPAN_QUEUE_SIZE: usize = 64;
 
 /// Stops the endpoint poller and exporter independently of host shutdown.
 pub(super) struct Worker {
@@ -77,7 +73,7 @@ pub(super) fn start(root: &Path, instance: &str, fixture: bool) -> Option<Worker
         .spawn(move || supervise(&root, &instance, fixture, signals, events))
         .is_err()
     {
-        report("could not start the resource telemetry worker");
+        diagnostics::record("telemetry.endpoint", None, "worker_unavailable");
         return None;
     }
     Some(worker)
@@ -107,7 +103,6 @@ fn supervise(
                 Err(_) => {
                     if !reported_config_error {
                         diagnostics::record("telemetry.endpoint", None, "rejected");
-                        report("resource telemetry endpoint file rejected");
                         reported_config_error = true;
                     }
                     None
@@ -120,18 +115,17 @@ fn supervise(
                 active = None;
                 if let Some(endpoint) = endpoint {
                     match Telemetry::new(&endpoint, instance, fixture) {
-                        Ok(telemetry) => {
+                        Ok(mut telemetry) => {
+                            telemetry.sample();
                             resource_telemetry::set_active(Some(telemetry.measurements.clone()));
                             active = Some((endpoint, telemetry));
-                            next_sample = Instant::now();
+                            next_sample = Instant::now() + INTERVAL;
                             reported_export_error = None;
                             diagnostics::record("telemetry.endpoint", None, "enabled");
-                            report("resource telemetry enabled");
                         }
-                        Err(_) if reported_export_error.is_none() => {
+                        Err(reason) if reported_export_error.is_none() => {
                             reported_export_error = Some(endpoint);
-                            diagnostics::record("telemetry.endpoint", None, "export_unavailable");
-                            report("could not initialize resource telemetry");
+                            diagnostics::record("telemetry.endpoint", None, reason);
                         }
                         Err(_) => {}
                     }
@@ -191,23 +185,39 @@ struct Telemetry {
 }
 
 impl Telemetry {
-    fn new(base: &Url, instance: &str, fixture: bool) -> Result<Self> {
+    fn new(base: &Url, instance: &str, fixture: bool) -> Result<Self, &'static str> {
         // The SDK merges ambient headers even with an explicit destination.
         // Refuse to forward headers that may be intended for another service.
-        for name in [
+        if [
             "OTEL_EXPORTER_OTLP_HEADERS",
             "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
             "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-        ] {
-            ensure!(
-                std::env::var_os(name).is_none_or(|value| value.is_empty()),
-                "ambient OTLP headers are incompatible with this endpoint file"
-            );
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        {
+            return Err("ambient_headers");
         }
+        if [
+            "OTEL_EXPORTER_OTLP_COMPRESSION",
+            "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION",
+            "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+        {
+            return Err("unsupported_compression");
+        }
+        Self::build(base, instance, fixture).map_err(|_| "export_unavailable")
+    }
+
+    fn build(base: &Url, instance: &str, fixture: bool) -> Result<Self> {
         let endpoint = |signal| format!("{}/v1/{signal}", base.as_str().trim_end_matches('/'));
-        let client = exporter::Http::new(TIMEOUT)?;
+        let exporting = Arc::new(AtomicBool::new(true));
+        let client = exporter::Http::new(TIMEOUT, exporting.clone())?;
         let metric_exporter = opentelemetry_otlp::MetricExporter::builder()
             .with_http()
+            .with_temporality(Temporality::Cumulative)
             .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
             .with_endpoint(endpoint("metrics"))
             .with_http_client(client.clone())
@@ -236,7 +246,6 @@ impl Telemetry {
                 ),
             ])
             .build();
-        let exporting = Arc::new(AtomicBool::new(true));
         let metrics = SdkMeterProvider::builder()
             .with_resource(resource.clone())
             .with_reader(
@@ -255,13 +264,16 @@ impl Telemetry {
         )
         .with_batch_config(
             BatchConfigBuilder::default()
-                .with_max_queue_size(64)
+                .with_max_queue_size(SPAN_QUEUE_SIZE)
+                .with_max_export_batch_size(SPAN_QUEUE_SIZE)
                 .with_scheduled_delay(Duration::from_secs(1))
                 .build(),
         )
         .build();
         let traces = SdkTracerProvider::builder()
             .with_resource(resource)
+            .with_sampler(Sampler::AlwaysOn)
+            .with_span_limits(SpanLimits::default())
             .with_span_processor(processor)
             .build();
         let measurements = Arc::new(Measurements::with_channel_tracer(BoxedTracer::new(
@@ -603,7 +615,6 @@ impl Drop for Telemetry {
         let _ = self.metrics.shutdown_with_timeout(TIMEOUT);
         let _ = self.traces.shutdown_with_timeout(TIMEOUT);
         diagnostics::record("telemetry.endpoint", None, "disabled");
-        report("resource telemetry disabled");
     }
 }
 

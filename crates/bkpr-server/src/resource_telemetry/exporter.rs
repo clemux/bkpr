@@ -22,16 +22,21 @@ const MAX_REPLY_BYTES: usize = 64 * 1024;
 pub(super) struct Http {
     client: reqwest::blocking::Client,
     timeout: Duration,
+    active: Arc<AtomicBool>,
 }
 
 impl Http {
-    pub(super) fn new(timeout: Duration) -> Result<Self, reqwest::Error> {
+    pub(super) fn new(timeout: Duration, active: Arc<AtomicBool>) -> Result<Self, reqwest::Error> {
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .build()?;
-        Ok(Self { client, timeout })
+        Ok(Self {
+            client,
+            timeout,
+            active,
+        })
     }
 }
 
@@ -41,6 +46,10 @@ impl HttpClient for Http {
         let mut request: reqwest::blocking::Request = request.try_into()?;
         // The per-request timeout also reaches the asynchronous response body.
         *request.timeout_mut() = Some(self.timeout);
+        // The destination may have retired while the SDK encoded the batch.
+        if !self.active.load(Ordering::Acquire) {
+            return Err(io::Error::other("retired OTLP destination").into());
+        }
         let mut reply = self.client.execute(request)?.error_for_status()?;
         let status = reply.status();
         let headers = std::mem::take(reply.headers_mut());

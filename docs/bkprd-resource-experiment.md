@@ -12,20 +12,27 @@ worker sends OTLP protobuf to `/v1/metrics` and `/v1/traces`. Use a collector fo
 authentication and onward delivery. The worker checks the file at startup and
 every five seconds. Replace it atomically to change destinations. A missing or
 invalid file switches off metrics and traces. Use a private sandbox for on/off
-comparisons. When the exporter cannot start, the worker keeps retrying and
-reports the failure once. Changing the endpoint or starting the exporter resets
-that limit.
+comparisons. When exporter setup returns an error, the worker keeps retrying
+and submits one notice to local diagnostics. Changing the endpoint or starting
+the exporter resets that limit. Endpoint notices use the bounded diagnostics
+queue so a blocked stderr pipe cannot hold up a switch. Nonempty ambient OTLP
+headers or any OTLP compression setting prevent exporter startup. Diagnostics identify these
+cases as `ambient_headers` and `unsupported_compression` without their values.
 
 The exporter uses the maintained OpenTelemetry Rust SDK with OTLP/HTTP. A
 blocking HTTP client on exporter threads reuses one connection pool, has a
 two-second request deadline, rejects replies larger than 64 KiB, and ignores
 proxy settings and redirects. A periodic metric reader aggregates data in
-memory and the trace batch queue holds at most 64 spans. The branch does not
-add a retry queue or send data
-through the local diagnostic log. Each destination has its own counters,
-providers and queues. Retiring a destination closes its export gate before
+memory and the trace batch queue holds at most 64 spans. The daemon sets
+cumulative temporality, batch size, sampling and span limits explicitly so
+ambient SDK settings cannot discard events or links. The branch does not
+add a retry queue or send data through the local diagnostic log.
+Each destination has its own counters, providers and queues. Retiring a
+destination closes its export gate before
 provider shutdown. An admitted HTTP export can finish within its request
-deadline. New destinations start with fresh counters.
+deadline. New destinations start with fresh counters. Failed batches are lost.
+Shutdown signals the worker without waiting for a final export. Both shutdown
+and destination changes can discard queued telemetry.
 
 The feature adds `arc-swap` 1.9.3 (Apache-2.0 or MIT) to publish each active
 counter set atomically. Its lock-free readers keep the timed request and PTY
@@ -143,5 +150,6 @@ Use these counters to estimate volume and compare with the receiver.
 - `bkpr.channel.trace.spans` counts selected spans and candidates omitted
   by the interval budget.
 - `bkpr.channel.trace.exports` counts channel spans in successful and
-  failed OTLP export calls. Compare against selected counts after draining
-  the workload, since in-flight spans can contribute to the difference.
+  failed SDK export calls. A successful call can include partial rejection
+  by the collector. Check the receiver for acceptance. In-flight spans and
+  SDK queue drops can both leave a gap between selected and exported counts.

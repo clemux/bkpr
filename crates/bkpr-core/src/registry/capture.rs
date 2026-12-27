@@ -666,6 +666,26 @@ impl Registry {
             })
             .collect()
     }
+    /// What the probe cache holds, unchanged by reading it. `None` when only
+    /// `observe_launch` can answer: no entry, or a probe that has timed out.
+    fn known_launch(
+        &self,
+        pane_id: &str,
+        kind: HarnessKind,
+        process: &Process,
+    ) -> Option<(Option<String>, Option<bool>, bool)> {
+        let observations = self.inner.integration_observations.lock().unwrap();
+        let known = observations.get(&IntegrationKey {
+            pane_id: pane_id.to_owned(),
+            kind: kind.as_str(),
+            pid: process.pid as u32,
+            birth: process.identity.clone(),
+        })?;
+        let timed_out = known.pending
+            && !known.resolved
+            && known.started_at.elapsed() >= super::INTEGRATION_PROBE_TIMEOUT;
+        (!timed_out).then(|| (known.launch_selector.clone(), known.durable, known.resolved))
+    }
     /// Resolve a launch's selector and cached integration observation, queueing a probe on miss.
     fn observe_launch(
         &self,
@@ -1337,20 +1357,34 @@ impl Registry {
                 continue;
             }
             let unmanaged = managed.is_none();
+            let known = if unmanaged
+                && view == View::Recent
+                && let Some((_, p, kind)) = selected
+            {
+                let Some(known) = self.known_launch(id, kind, p) else {
+                    return false;
+                };
+                Some(known)
+            } else {
+                None
+            };
             let info = selected.and_then(|(_, p, kind)| {
                 let cwd = cwd.clone()?;
-                let (launch_selector, durable_integration, integration_resolved) = if unmanaged {
-                    self.observe_launch(
-                        id,
-                        kind,
-                        p.pid as u32,
-                        &p.identity,
-                        Some(&cwd),
-                        probe_integration && view != View::Recent,
-                    )
-                } else {
-                    (None, None, true)
-                };
+                let (launch_selector, durable_integration, integration_resolved) =
+                    if let Some(known) = known {
+                        known
+                    } else if unmanaged {
+                        self.observe_launch(
+                            id,
+                            kind,
+                            p.pid as u32,
+                            &p.identity,
+                            Some(&cwd),
+                            probe_integration,
+                        )
+                    } else {
+                        (None, None, true)
+                    };
                 Some(HarnessInfo {
                     kind,
                     pid: p.pid as u32,

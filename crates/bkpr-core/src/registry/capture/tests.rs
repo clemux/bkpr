@@ -1495,6 +1495,132 @@ fn table_older_than_the_native_child_does_not_store_its_launchers_directory() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn recent_tables_do_not_leave_an_evicted_probe_unresolved() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    registry
+        .configure_harnesses(&fixture.socket, &std::env::current_exe().unwrap())
+        .unwrap();
+    registry
+        .inner
+        .observer_started
+        .store(true, Ordering::Release);
+    let (release, held) = crossbeam_channel::unbounded::<()>();
+    *registry.inner.integration_probe_hook.lock().unwrap() =
+        Some(Arc::new(move |_: &IntegrationProbe| {
+            let _ = held.recv_timeout(Duration::from_secs(8));
+            Some(false)
+        }));
+    // The installed executable is recognized but offers no selector, so a pending
+    // probe and a missing one give the same facts.
+    let binary = fixture.home.join("native/share/claude/versions/2.1.321");
+    registry
+        .request(Request::new(Operation::PaneSpawn {
+            workspace_id: None,
+            window_id: None,
+            expected_revision: None,
+            panes: vec![PaneSpawnEntry {
+                reference: "pane".into(),
+                spec: PaneSpawnSpec {
+                    argv: vec![
+                        binary.to_str().unwrap().into(),
+                        "-c".into(),
+                        "IFS= read -r hold".into(),
+                    ],
+                    cwd: fixture.home.clone(),
+                    home: fixture.home.clone(),
+                    title: None,
+                    isolated_environment: true,
+                    size: Size {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                },
+            }],
+            layout: None,
+        }))
+        .unwrap();
+    let harness = || registry.snapshot().unwrap().panes.remove(0).harness;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pending = loop {
+        registry.observe_processes();
+        if let Some(harness) = harness() {
+            break harness;
+        }
+        assert!(Instant::now() < deadline, "harness was not observed");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(!pending.integration_resolved);
+    assert_eq!(pending.launch_selector, None);
+    let key = IntegrationKey {
+        pane_id: registry.snapshot().unwrap().panes[0].id.clone(),
+        kind: "claude",
+        pid: pending.pid,
+        birth: pending.birth.clone(),
+    };
+    let scans = std::cell::Cell::new(0);
+    let observe_recent = || {
+        scans.set(0);
+        registry.observe_processes_with_options(
+            Some(Arc::new(proc::ownership_snapshot([]).unwrap())),
+            |panes| {
+                scans.set(scans.get() + 1);
+                Registry::scan_panes(panes)
+            },
+            true,
+        );
+        scans.get()
+    };
+    let last_used = || registry.inner.integration_observations.lock().unwrap()[&key].last_used;
+    let used = last_used();
+    assert_eq!(observe_recent(), 0, "a probe known to be pending can wait");
+    assert_eq!(last_used(), used);
+    drop(release);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut cache = registry.inner.integration_observations.lock().unwrap();
+        if cache.get(&key).is_some_and(|entry| !entry.pending) {
+            for index in 1..super::super::MAX_INTEGRATION_OBSERVATIONS {
+                cache.insert(
+                    IntegrationKey {
+                        pane_id: format!("other-{index}"),
+                        ..key.clone()
+                    },
+                    IntegrationObservation {
+                        launch_selector: None,
+                        durable: None,
+                        pending: false,
+                        resolved: true,
+                        last_used: u64::MAX,
+                        started_at: Instant::now(),
+                    },
+                );
+            }
+            break;
+        }
+        drop(cache);
+        assert!(Instant::now() < deadline, "result was not stored");
+        thread::sleep(Duration::from_millis(5));
+    }
+    registry.observe_launch(&key.pane_id, HarnessKind::Claude, 1, "other", None, true);
+    assert!(
+        !registry
+            .inner
+            .integration_observations
+            .lock()
+            .unwrap()
+            .contains_key(&key)
+    );
+    assert_eq!(harness().as_ref(), Some(&pending));
+
+    assert_eq!(observe_recent(), 1, "a lost result is not a pending one");
+    assert!(harness().unwrap().integration_resolved);
+}
+
+#[cfg(target_os = "linux")]
 #[path = "channel_tests.rs"]
 mod channel_tests;
 

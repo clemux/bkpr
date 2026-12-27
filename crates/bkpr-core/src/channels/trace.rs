@@ -4,8 +4,8 @@ use super::{ChannelClaim, ChannelRecipient, WakeTarget};
 use crate::channel_tracing::Tracing;
 use bkpr_protocol::channels::MessageId;
 use opentelemetry::{
-    Context, KeyValue,
-    trace::{Span, SpanContext, SpanKind, TraceContextExt},
+    KeyValue,
+    trace::{Span, SpanContext, SpanKind},
 };
 use std::{
     collections::VecDeque,
@@ -121,7 +121,7 @@ impl WakeLinks {
             "channel.wake.claim",
             SystemTime::now(),
             SpanKind::Internal,
-            &Context::new(),
+            None,
         ) else {
             return;
         };
@@ -188,7 +188,7 @@ impl WakeLinks {
             "channel.wake.outcome",
             SystemTime::now(),
             SpanKind::Internal,
-            &Context::new().with_remote_span_context(claim),
+            Some(claim),
         ) else {
             return;
         };

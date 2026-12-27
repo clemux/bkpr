@@ -307,7 +307,10 @@ pub(crate) struct Timer {
 }
 
 impl Timer {
-    pub(crate) fn post_trace(&self) -> Option<crate::channel_tracing::PostScope> {
+    pub(crate) fn post_trace(
+        &self,
+        traceparent: Option<bkpr_protocol::wire::Traceparent>,
+    ) -> Option<crate::channel_tracing::PostScope> {
         let Timed::Request(kind) = self.timed else {
             return None;
         };
@@ -319,6 +322,7 @@ impl Timer {
                 Some(crate::channel_tracing::PostScope::admit(
                     self.measurements.clone(),
                     RequestKind::LABELS[kind as usize],
+                    traceparent,
                 ))
             }
             _ => None,

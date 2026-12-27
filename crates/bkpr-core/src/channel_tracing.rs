@@ -2,10 +2,14 @@
 
 use crate::resource_telemetry::{self, Measurements};
 use arc_swap::ArcSwapOption;
+use bkpr_protocol::wire::Traceparent;
 use opentelemetry::{
     Context,
     global::{BoxedSpan, BoxedTracer},
-    trace::{Span, SpanContext, SpanKind, Tracer},
+    trace::{
+        Span, SpanContext, SpanId, SpanKind, TraceContextExt, TraceFlags, TraceId, TraceState,
+        Tracer,
+    },
 };
 use std::{
     cell::{Cell, RefCell},
@@ -86,7 +90,7 @@ impl Tracing {
         name: &'static str,
         started_at: SystemTime,
         kind: SpanKind,
-        parent: &Context,
+        parent: Option<SpanContext>,
     ) -> Option<BoxedSpan> {
         let current = self.current.load();
         let current = current.as_ref().filter(|t| t.generation == generation)?;
@@ -99,11 +103,15 @@ impl Tracing {
             return None;
         }
         let tracer = &current.tracer;
+        let parent = match parent {
+            Some(span) => Context::new().with_remote_span_context(span),
+            None => Context::new(),
+        };
         let span = tracer
             .span_builder(name)
             .with_kind(kind)
             .with_start_time(started_at)
-            .start_with_context(tracer, parent);
+            .start_with_context(tracer, &parent);
         if span.is_recording() && span.span_context().is_sampled() {
             self.sampled.fetch_add(1, Relaxed);
             Some(span)
@@ -124,7 +132,8 @@ struct Post {
     operation: &'static str,
     admitted_at: SystemTime,
     dispatched_at: Option<SystemTime>,
-    authenticated: bool,
+    authenticated_at: Option<SystemTime>,
+    traceparent: Option<Traceparent>,
     span: Option<BoxedSpan>,
 }
 
@@ -134,22 +143,61 @@ impl Post {
             && self.generation == self.measurements.channel_tracing.generation()
             && resource_telemetry::is_active(&self.measurements)
     }
+
+    fn start(&self, parent: Option<SpanContext>) -> Option<BoxedSpan> {
+        let dispatched_at = self.dispatched_at?;
+        let authenticated_at = self.authenticated_at?;
+        let mut span = self.measurements.channel_tracing.start(
+            self.generation?,
+            self.operation,
+            self.admitted_at,
+            SpanKind::Server,
+            parent,
+        )?;
+        span.add_event_with_timestamp("dispatch", dispatched_at, Vec::new());
+        span.add_event_with_timestamp("native_authenticated", authenticated_at, Vec::new());
+        Some(span)
+    }
+
+    // Caller authentication precedes channel and workspace checks. Only a
+    // commit or an authorized receipt lookup can join a caller's trace.
+    fn accepted_span(&mut self) -> Option<&mut BoxedSpan> {
+        if let Some(parent) = self.traceparent.take() {
+            if !parent.sampled() || !self.is_current() {
+                return None;
+            }
+            self.span = self.start(Some(SpanContext::new(
+                TraceId::from_bytes(parent.trace_id()),
+                SpanId::from_bytes(parent.parent_id()),
+                TraceFlags::SAMPLED,
+                true,
+                TraceState::default(),
+            )));
+        }
+        self.span.as_mut()
+    }
 }
 
 #[must_use]
 pub(crate) struct PostScope;
 
 impl PostScope {
-    pub(crate) fn admit(measurements: Arc<Measurements>, operation: &'static str) -> Self {
+    pub(crate) fn admit(
+        measurements: Arc<Measurements>,
+        operation: &'static str,
+        traceparent: Option<Traceparent>,
+    ) -> Self {
         REQUEST.with_borrow_mut(|current| {
             debug_assert!(current.is_none(), "one native request per trace scope");
+            let generation = measurements.channel_tracing.generation();
             *current = Some(Post {
-                generation: measurements.channel_tracing.generation(),
+                generation,
                 measurements,
                 operation,
                 admitted_at: SystemTime::now(),
                 dispatched_at: None,
-                authenticated: false,
+                authenticated_at: None,
+                traceparent: generation.and(traceparent),
                 span: None,
             });
         });
@@ -190,31 +238,16 @@ pub(crate) fn native_authenticated_post() {
     }
     REQUEST.with_borrow_mut(|current| {
         let Some(post) = current.as_mut() else { return };
-        let Some(dispatched_at) = post.dispatched_at else {
-            return;
-        };
-        if post.authenticated {
+        if post.dispatched_at.is_none() || post.authenticated_at.is_some() {
             return;
         }
-        post.authenticated = true;
+        post.authenticated_at = Some(SystemTime::now());
         post.measurements
             .channel_tracing
             .observe(Observation::Post, 1);
-        let Some(generation) = post.generation else {
-            return;
-        };
-        let Some(mut span) = post.measurements.channel_tracing.start(
-            generation,
-            post.operation,
-            post.admitted_at,
-            SpanKind::Server,
-            &Context::new(),
-        ) else {
-            return;
-        };
-        span.add_event_with_timestamp("dispatch", dispatched_at, Vec::new());
-        span.add_event("native_authenticated", Vec::new());
-        post.span = Some(span);
+        if post.generation.is_some() && post.traceparent.is_none() {
+            post.span = post.start(None);
+        }
     });
 }
 
@@ -223,7 +256,7 @@ pub(crate) fn replayed_post() {
         return;
     }
     REQUEST.with_borrow_mut(|current| {
-        if let Some(span) = current.as_mut().and_then(|post| post.span.as_mut()) {
+        if let Some(span) = current.as_mut().and_then(Post::accepted_span) {
             span.add_event("replayed", Vec::new());
         }
     });
@@ -238,9 +271,10 @@ pub(crate) fn committed_post() -> Option<(u64, SpanContext)> {
         if !post.is_current() {
             return None;
         }
-        let span = post.span.as_mut()?;
+        let generation = post.generation?;
+        let span = post.accepted_span()?;
         span.add_event("committed", Vec::new());
-        Some((post.generation?, span.span_context().clone()))
+        Some((generation, span.span_context().clone()))
     })
 }
 

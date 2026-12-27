@@ -704,7 +704,8 @@ impl BoundSocket {
                     #[cfg(feature = "resource-telemetry")]
                     let mut post_trace = None;
                     let result = (|| -> Result<Option<Payload>> {
-                        let (request, reply_support, request_buffer) = incoming?;
+                        let (request, metadata, request_buffer) = incoming?;
+                        let reply_support = metadata.reply_support;
                         #[cfg(feature = "resource-telemetry")]
                         let _timing = crate::request_telemetry::request(&request.operation);
                         supports_authority_failure = reply_support.authority_failure;
@@ -713,7 +714,7 @@ impl BoundSocket {
                         let service = service.as_ref().context("endpoint is shutting down")?;
                         #[cfg(feature = "resource-telemetry")]
                         if service.registry().is_some() {
-                            post_trace = _timing.as_ref().and_then(crate::request_telemetry::Timer::post_trace);
+                            post_trace = _timing.as_ref().and_then(|timer| timer.post_trace(metadata.traceparent));
                         }
                         diagnostic = diagnostic_operation(&request.operation);
                         response_target = response_target_id(&request.operation);

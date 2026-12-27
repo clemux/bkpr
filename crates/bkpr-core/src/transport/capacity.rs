@@ -3,7 +3,6 @@ use super::*;
 // Large bodies cannot consume the reserve used by ordinary small control frames.
 // Reservations include the decoder's bounded owned-data expansion, not just the
 // raw frame. They are byte budgets, not watcher/client admission slots.
-const SMALL_REQUEST: usize = 64 * 1024;
 const SMALL_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const LARGE_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 
@@ -33,7 +32,7 @@ impl FrameBuffers {
         }
     }
     pub(super) fn reserve(&self, payload: usize) -> Result<BufferReservation<'_>> {
-        let (used, limit) = if payload <= SMALL_REQUEST {
+        let (used, limit) = if payload <= wire::MAX_SMALL_REQUEST {
             (&self.small, self.small_limit)
         } else {
             (&self.large, self.large_limit)
@@ -46,8 +45,8 @@ impl FrameBuffers {
     }
 }
 impl BufferReservation<'_> {
-    pub(super) fn decode(&mut self, bytes: &[u8]) -> Result<(Request, wire::ReplySupport)> {
-        wire::decode_request_with_reply_support(bytes, &mut |owned| {
+    pub(super) fn decode(&mut self, bytes: &[u8]) -> Result<(Request, wire::RequestMetadata)> {
+        wire::decode_request_with_metadata(bytes, &mut |owned| {
             // Charge before each decoder reserve/copy. The lock covers only an
             // integer update, never parsing, allocation, network I/O or dispatch.
             let mut current = self.used.lock().unwrap();
@@ -188,7 +187,7 @@ pub(super) fn read_native<'a>(
     buffers: &'a FrameBuffers,
     decode_work: &WorkStages,
     header: &Header,
-) -> Result<(Request, wire::ReplySupport, BufferReservation<'a>)> {
+) -> Result<(Request, wire::RequestMetadata, BufferReservation<'a>)> {
     // No worker gate is held while the peer supplies its header or body.
     let length = wire::frame_payload_len(header, Kind::Request, MAX_REQUEST)?;
     let mut reservation = buffers
@@ -201,11 +200,11 @@ pub(super) fn read_native<'a>(
     bytes.resize(length, 0);
     stream.read_exact(&mut bytes)?;
     let work = decode_work.enter_decode()?;
-    let (request, reply_support) = reservation.decode(&bytes)?;
+    let (request, metadata) = reservation.decode(&bytes)?;
     drop(bytes);
     reservation.release_raw(length);
     drop(work);
-    Ok((request, reply_support, reservation))
+    Ok((request, metadata, reservation))
 }
 
 #[cfg(test)]

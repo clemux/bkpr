@@ -7,6 +7,16 @@ use crate::{
 use std::{collections::HashMap, sync::atomic::Ordering, thread};
 mod native_status;
 
+/// What a process table can prove about a pane's foreground program.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    /// Read some time ago for another purpose: confirms what is known, writes nothing.
+    Recent,
+    /// Read now, but may omit processes: cannot withdraw a harness.
+    Scoped,
+    Full,
+}
+
 fn observation_resolved(
     observation: &mut IntegrationObservation,
 ) -> (Option<String>, Option<bool>, bool) {
@@ -656,6 +666,26 @@ impl Registry {
             })
             .collect()
     }
+    /// What the probe cache holds, unchanged by reading it. `None` when only
+    /// `observe_launch` can answer: no entry, or a probe that has timed out.
+    fn known_launch(
+        &self,
+        pane_id: &str,
+        kind: HarnessKind,
+        process: &Process,
+    ) -> Option<(Option<String>, Option<bool>, bool)> {
+        let observations = self.inner.integration_observations.lock().unwrap();
+        let known = observations.get(&IntegrationKey {
+            pane_id: pane_id.to_owned(),
+            kind: kind.as_str(),
+            pid: process.pid as u32,
+            birth: process.identity.clone(),
+        })?;
+        let timed_out = known.pending
+            && !known.resolved
+            && known.started_at.elapsed() >= super::INTEGRATION_PROBE_TIMEOUT;
+        (!timed_out).then(|| (known.launch_selector.clone(), known.durable, known.resolved))
+    }
     /// Resolve a launch's selector and cached integration observation, queueing a probe on miss.
     fn observe_launch(
         &self,
@@ -771,7 +801,7 @@ impl Registry {
         harness: Option<HarnessInfo>,
         expected_capture_version: Option<u64>,
     ) -> Result<()> {
-        self.publish_process_facts(id, pane, cwd, harness, expected_capture_version, false)
+        self.publish_process_facts(id, pane, cwd, harness, expected_capture_version, View::Full)
             .map(|_| ())
     }
 
@@ -783,7 +813,7 @@ impl Registry {
         cwd: Option<PathBuf>,
         mut harness: Option<HarnessInfo>,
         expected_capture_version: Option<u64>,
-        scoped: bool,
+        view: View,
     ) -> Result<bool> {
         let _transaction = self.inner.transaction.lock().unwrap();
         let mut notification_capture = pane.shared.notification_capture.lock().unwrap();
@@ -829,6 +859,15 @@ impl Registry {
             .position(|p| p.id == id && p.status == PaneStatus::Running)
             .context("pane execution ended")?;
         let info = &state.record.registry.panes[index];
+        // A recent table can miss a program that has started since, so even a live choice
+        // from it may be the wrong one. Only a fresh scan may change or store anything.
+        if view == View::Recent {
+            return Ok(info.foreground_cwd == cwd
+                && info.harness == harness
+                && cwd
+                    .as_deref()
+                    .is_some_and(|cwd| directories::settled(&state, id, pane, cwd, native)));
+        }
         let notification_changed = info.harness.as_ref().map(|h| {
             (
                 h.kind,
@@ -844,7 +883,7 @@ impl Registry {
                 super::notification_capture::managed_authority(h.managed.as_ref()),
             )
         });
-        if scoped && notification_changed && info.harness.is_some() {
+        if view != View::Full && notification_changed && info.harness.is_some() {
             return Ok(false);
         }
         if let Some(cwd) = cwd.as_deref() {
@@ -993,7 +1032,7 @@ impl Registry {
                         }
                     }
                     if std::time::Instant::now() >= next_process {
-                        registry.observe_processes();
+                        registry.observe_processes_periodically();
                         let _ = registry.flush_directories();
                         next_process = std::time::Instant::now() + Duration::from_millis(200);
                     }
@@ -1065,24 +1104,32 @@ impl Registry {
             }
         }
     }
+    /// Discover from the ownership sampler's last table where it is conclusive,
+    /// so that an unchanged workspace needs one descendant scan rather than two.
+    fn observe_processes_periodically(&self) {
+        #[cfg(target_os = "linux")]
+        let recent = proc::recent_ownership_table();
+        #[cfg(not(target_os = "linux"))]
+        let recent = None;
+        self.observe_processes_with_options(recent, Self::scan_panes, true);
+    }
+    #[cfg(test)]
     pub(super) fn observe_processes(&self) {
-        self.observe_processes_with_options(
-            |panes| {
-                #[cfg(target_os = "linux")]
-                return proc::pane_snapshot(panes.iter().map(|(_, _, root)| root)).ok();
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = panes;
-                    None
-                }
-            },
-            true,
-        );
+        self.observe_processes_with_options(None, Self::scan_panes, true);
+    }
+    fn scan_panes(panes: &[(String, Pane, Process)]) -> Option<HashMap<i32, Process>> {
+        #[cfg(target_os = "linux")]
+        return proc::pane_snapshot(panes.iter().map(|(_, _, root)| root)).ok();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = panes;
+            None
+        }
     }
 
     /// Observe recovery directories from a full process snapshot before termination.
     pub(super) fn checkpoint_processes(&self) {
-        self.observe_processes_with_options(|_| None, false);
+        self.observe_processes_with_options(None, |_| None, false);
     }
 
     #[cfg(test)]
@@ -1090,11 +1137,12 @@ impl Registry {
         &self,
         scoped_snapshot: impl FnOnce(&[(String, Pane, Process)]) -> Option<HashMap<i32, Process>>,
     ) {
-        self.observe_processes_with_options(scoped_snapshot, true);
+        self.observe_processes_with_options(None, scoped_snapshot, true);
     }
 
     fn observe_processes_with_options(
         &self,
+        recent: Option<Arc<HashMap<i32, Process>>>,
         scoped_snapshot: impl FnOnce(&[(String, Pane, Process)]) -> Option<HashMap<i32, Process>>,
         probe_integration: bool,
     ) {
@@ -1114,9 +1162,13 @@ impl Registry {
                 let _ = self.publish_facts(id, pane, None, None, Some(version));
             }
         };
-        let scoped = scoped_snapshot(&panes);
+        let mut scoped_snapshot = Some(scoped_snapshot);
+        let mut scan = || scoped_snapshot.take().and_then(|scan| scan(&panes));
+        let scoped = if recent.is_none() { scan() } else { None };
         let shared;
-        let table: &HashMap<i32, Process> = if let Some(table) = &scoped {
+        let table: &HashMap<i32, Process> = if let Some(table) = &recent {
+            table
+        } else if let Some(table) = &scoped {
             table
         } else {
             shared = match proc::fresh_snapshot() {
@@ -1172,23 +1224,33 @@ impl Registry {
             self.inner.channels.reconcile_retired_work();
             self.role_launches_changed();
         }
-        if !self.publish_process_sample(
-            &panes,
-            &valid_launches,
-            table,
-            version,
-            scoped.is_some(),
-            probe_integration,
-        ) && let Ok(full) = proc::fresh_snapshot()
-        {
+        let view = if recent.is_some() {
+            View::Recent
+        } else if scoped.is_some() {
+            View::Scoped
+        } else {
+            View::Full
+        };
+        let publish = |table: &HashMap<i32, Process>, view| {
             self.publish_process_sample(
                 &panes,
                 &valid_launches,
-                &full,
+                table,
                 version,
-                false,
+                view,
                 probe_integration,
-            );
+            )
+        };
+        let mut settled = publish(table, view);
+        // Anything a recent table cannot settle gets the scan it stood in for.
+        if !settled
+            && view == View::Recent
+            && let Some(table) = scan()
+        {
+            settled = publish(&table, View::Scoped);
+        }
+        if !settled && let Ok(full) = proc::fresh_snapshot() {
+            publish(&full, View::Full);
         }
     }
 
@@ -1198,7 +1260,7 @@ impl Registry {
         valid_launches: &[Launch],
         table: &HashMap<i32, Process>,
         version: u64,
-        scoped: bool,
+        view: View,
         probe_integration: bool,
     ) -> bool {
         let mut foreground: HashMap<u64, Vec<&Process>> = HashMap::new();
@@ -1211,7 +1273,7 @@ impl Registry {
         let mut kinds = HashMap::new();
         for (id, pane, root) in panes {
             let publish = |cwd, harness| {
-                self.publish_process_facts(id, pane, cwd, harness, Some(version), scoped)
+                self.publish_process_facts(id, pane, cwd, harness, Some(version), view)
                     .unwrap_or(true)
             };
             let Some(current_root) = table
@@ -1295,20 +1357,34 @@ impl Registry {
                 continue;
             }
             let unmanaged = managed.is_none();
+            let known = if unmanaged
+                && view == View::Recent
+                && let Some((_, p, kind)) = selected
+            {
+                let Some(known) = self.known_launch(id, kind, p) else {
+                    return false;
+                };
+                Some(known)
+            } else {
+                None
+            };
             let info = selected.and_then(|(_, p, kind)| {
                 let cwd = cwd.clone()?;
-                let (launch_selector, durable_integration, integration_resolved) = if unmanaged {
-                    self.observe_launch(
-                        id,
-                        kind,
-                        p.pid as u32,
-                        &p.identity,
-                        Some(&cwd),
-                        probe_integration,
-                    )
-                } else {
-                    (None, None, true)
-                };
+                let (launch_selector, durable_integration, integration_resolved) =
+                    if let Some(known) = known {
+                        known
+                    } else if unmanaged {
+                        self.observe_launch(
+                            id,
+                            kind,
+                            p.pid as u32,
+                            &p.identity,
+                            Some(&cwd),
+                            probe_integration,
+                        )
+                    } else {
+                        (None, None, true)
+                    };
                 Some(HarnessInfo {
                     kind,
                     pid: p.pid as u32,

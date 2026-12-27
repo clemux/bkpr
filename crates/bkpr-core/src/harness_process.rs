@@ -31,6 +31,8 @@ pub(crate) use platform::{cwd, process};
 #[cfg(target_os = "linux")]
 pub(crate) use platform::{launch_in_pane, ownership_snapshot, pane_snapshot, snapshot};
 mod sampler;
+#[cfg(target_os = "linux")]
+pub(crate) use sampler::recent_ownership_table;
 pub(crate) use sampler::{ObservationLease, fresh_snapshot};
 
 /// Read only the kernel parent PID, including for ancestors owned by another UID.
@@ -397,7 +399,22 @@ mod platform {
         os::unix::{ffi::OsStringExt, fs::MetadataExt},
     };
     fn parse_stat(pid: i32, stat: &str, boot: &str, include_exited: bool) -> Option<Process> {
-        let (_prefix, tail) = stat.rsplit_once(") ")?;
+        let process = parse_fields(pid, stat, boot, include_exited)?;
+        #[cfg(feature = "resource-telemetry")]
+        if let Some((prefix, tail)) = stat.rsplit_once(") ")
+            && tail.starts_with('Z')
+        {
+            crate::resource_telemetry::zombie_stat(
+                pid,
+                process.birth_ticks,
+                process.parent,
+                prefix,
+            );
+        }
+        Some(process)
+    }
+    fn parse_fields(pid: i32, stat: &str, boot: &str, include_exited: bool) -> Option<Process> {
+        let (_, tail) = stat.rsplit_once(") ")?;
         let mut fields = tail.split_whitespace();
         let state = fields.next()?;
         if !include_exited && matches!(state, "Z" | "X") {
@@ -409,10 +426,6 @@ mod platform {
         let tty = fields.next()?.parse::<i64>().ok()? as u64;
         let foreground = fields.next()?.parse().ok()?;
         let birth_ticks = fields.nth(13)?.parse().ok()?;
-        #[cfg(feature = "resource-telemetry")]
-        if state == "Z" {
-            crate::resource_telemetry::zombie_stat(pid, birth_ticks, parent, _prefix);
-        }
         Some(Process {
             pid,
             parent,
@@ -590,17 +603,31 @@ mod platform {
     }
 
     /// Observe daemon descendants (including adopted children) and exact retained pane members.
+    /// Other users' processes are walked through but never returned, as in a full scan.
     pub(crate) fn ownership_snapshot(
         retained: impl IntoIterator<Item = (i32, u64)>,
     ) -> Result<HashMap<i32, Process>> {
         require_children_abi()?;
-        let daemon = scoped_process(std::process::id() as i32, true)?;
-        descendant_snapshot(
-            std::iter::once(Ok(daemon)).chain(retained.into_iter().map(|(pid, birth)| {
-                Ok(scoped_process(pid, true)?.filter(|p| p.birth_ticks == birth))
-            })),
-            |pid| scoped_process(pid, true),
-        )
+        let foreign = std::cell::RefCell::new(std::collections::HashSet::new());
+        let visit = |pid| -> Result<Option<Process>> {
+            Ok(inspect(pid, Foreign::Walk)?.map(|(process, owned)| {
+                if !owned {
+                    foreign.borrow_mut().insert(pid);
+                }
+                process
+            }))
+        };
+        let mut table = descendant_snapshot(
+            std::iter::once(visit(std::process::id() as i32)).chain(
+                retained
+                    .into_iter()
+                    .map(|(pid, birth)| Ok(visit(pid)?.filter(|p| p.birth_ticks == birth))),
+            ),
+            visit,
+        )?;
+        // Consumers derive new cleanup membership from the rows of this table.
+        table.retain(|pid, _| !foreign.borrow().contains(pid));
+        Ok(table)
     }
 
     fn descendant_snapshot(
@@ -703,30 +730,80 @@ mod platform {
     }
 
     fn scoped_process(pid: i32, require_visible: bool) -> Result<Option<Process>> {
+        let foreign = if require_visible {
+            Foreign::Reject
+        } else {
+            Foreign::Omit
+        };
+        Ok(inspect(pid, foreign)?.map(|(process, _)| process))
+    }
+
+    /// How to treat a process of another user. All but `Omit` also require a live
+    /// process to be visible in procfs.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Foreign {
+        Omit,
+        Reject,
+        Walk,
+    }
+
+    /// Read one process, and whether it belongs to this user.
+    fn inspect(pid: i32, foreign: Foreign) -> Result<Option<(Process, bool)>> {
         if pid <= 0 {
             return Ok(None);
         }
+        let require_visible = foreign != Foreign::Omit;
         let mut path = PathBuf::from(format!("/proc/{pid}"));
-        match fs::metadata(&path) {
-            Ok(metadata) if metadata.uid() != unsafe { libc::geteuid() } => {
-                anyhow::ensure!(
-                    !require_visible,
-                    "cannot enumerate descendants of process {pid} owned by a different user"
-                );
-                return Ok(None);
+        let owned = match fs::metadata(&path) {
+            Ok(metadata) => owner(pid, &metadata) == unsafe { libc::geteuid() },
+            Err(error) if gone(&error) => {
+                return Ok(absent_process(pid, require_visible)?.map(|process| (process, true)));
             }
-            Ok(_) => {}
-            Err(error) if gone(&error) => return absent_process(pid, require_visible),
             Err(error) => return Err(error.into()),
+        };
+        if !owned && foreign != Foreign::Walk {
+            anyhow::ensure!(
+                foreign == Foreign::Omit,
+                "cannot enumerate descendants of process {pid} owned by a different user"
+            );
+            return Ok(None);
         }
         path.push("stat");
-        match fs::read_to_string(path) {
-            Ok(stat) => Ok(Some(parse_stat(pid, &stat, boot()?, true).ok_or_else(
-                || anyhow::anyhow!("invalid Linux process stat during scoped inspection"),
-            )?)),
+        let process = inspect_stat(pid, fs::read_to_string(path), owned, require_visible)?;
+        Ok(process.map(|process| (process, owned)))
+    }
+
+    fn inspect_stat(
+        pid: i32,
+        contents: std::io::Result<String>,
+        owned: bool,
+        require_visible: bool,
+    ) -> Result<Option<Process>> {
+        match contents {
+            Ok(stat) => {
+                // A full scan never counts another user's zombies.
+                let parse = if owned { parse_stat } else { parse_fields };
+                Ok(Some(parse(pid, &stat, boot()?, true).ok_or_else(|| {
+                    anyhow::anyhow!("invalid Linux process stat during scoped inspection")
+                })?))
+            }
             Err(error) if gone(&error) => absent_process(pid, require_visible),
             Err(error) => Err(error.into()),
         }
+    }
+
+    #[cfg(not(test))]
+    fn owner(_pid: i32, metadata: &fs::Metadata) -> u32 {
+        metadata.uid()
+    }
+    #[cfg(test)]
+    thread_local! {
+        /// A process this thread sees as another user's.
+        static FOREIGN_PID: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    }
+    #[cfg(test)]
+    fn owner(pid: i32, metadata: &fs::Metadata) -> u32 {
+        metadata.uid() + u32::from(FOREIGN_PID.get() == pid)
     }
 
     fn absent_process(pid: i32, require_visible: bool) -> Result<Option<Process>> {
@@ -843,7 +920,10 @@ mod platform {
     }
     #[cfg(test)]
     mod tests {
-        use super::{descendant_snapshot, launch_in_pane, pane_snapshot, process, snapshot};
+        use super::{
+            FOREIGN_PID, descendant_snapshot, inspect_stat, launch_in_pane, ownership_snapshot,
+            pane_snapshot, process, require_children_abi, snapshot,
+        };
         use std::{
             fs,
             io::Read,
@@ -909,6 +989,70 @@ mod platform {
                 assert_eq!(snapshot().unwrap()[&child].parent, pane.pid);
                 drop(release);
             });
+        }
+
+        #[test]
+        fn ownership_walks_through_other_users_processes_without_returning_them() {
+            if require_children_abi().is_err() {
+                return;
+            }
+            let mut top = Command::new("/bin/sh")
+                .args(["-c", "/bin/sh -c '/bin/sleep 60 & echo $! $$; wait' & wait"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let root = process(top.id() as i32).unwrap().unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(top.stdout.as_mut().unwrap()),
+                &mut line,
+            )
+            .unwrap();
+            let (below, middle) = line.trim().split_once(' ').unwrap();
+            let (below, middle): (i32, i32) = (below.parse().unwrap(), middle.parse().unwrap());
+            let birth = process(middle).unwrap().unwrap().birth_ticks;
+            FOREIGN_PID.set(middle);
+            // The second pass also retains the process that now belongs to another user.
+            // Other tests' children come and go below this process and can fail one pass.
+            let tables = [None, Some((middle, birth))].map(|retained| {
+                (0..200)
+                    .map(|_| {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                        ownership_snapshot(retained)
+                    })
+                    .find(|table| {
+                        !table.as_ref().is_err_and(|error| {
+                            error.to_string() == "parent changed during process traversal"
+                        })
+                    })
+                    .unwrap()
+            });
+            let discovery = pane_snapshot([&root]);
+            FOREIGN_PID.set(0);
+            // A live process whose stat cannot be read is not a finished one.
+            let unreadable = [libc::ENOENT, libc::ESRCH, libc::EIO].map(|errno| {
+                let error = std::io::Error::from_raw_os_error(errno);
+                inspect_stat(middle, Err(error), false, true)
+            });
+            // Bottom first: each shell then ends by itself.
+            unsafe { libc::kill(below, libc::SIGKILL) };
+            top.wait().unwrap();
+            for table in tables {
+                let table = table.unwrap();
+                assert!(table.contains_key(&root.pid));
+                assert!(!table.contains_key(&middle));
+                assert_eq!(table[&below].parent, middle);
+            }
+            assert!(
+                discovery
+                    .unwrap_err()
+                    .to_string()
+                    .ends_with("owned by a different user")
+            );
+            assert!(unreadable.iter().all(Result::is_err));
+            let error = std::io::Error::from_raw_os_error(libc::ESRCH);
+            let finished = inspect_stat(middle, Err(error), false, true);
+            assert!(finished.unwrap().is_none());
         }
 
         #[test]

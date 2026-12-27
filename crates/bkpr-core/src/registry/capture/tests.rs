@@ -160,6 +160,10 @@ fn managed_peer_fixture() {
         "fixture must exercise the installer executable, not a named hard link"
     );
     let nested = home.join("nested/claude");
+    if home.join("test-hold-native").exists() {
+        fs::write(home.join("native-held"), b"launcher alone").unwrap();
+        await_file(&home.join("start-native"));
+    }
     // Keep the native process stable by the time the parent samples the OSC
     // report. A replacement binding must not inherit an earlier report.
     let mut child = ChildGuard(Command::new(&native)
@@ -1316,6 +1320,304 @@ fn unmanaged_launch_observation_publishes_selector_and_durable_integration_once(
         assert_eq!(harness.durable_integration, Some(false));
         assert_eq!(harness.launch_selector.as_deref(), Some(selector));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recent_ownership_table_confirms_programs_but_never_withdraws_them() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    registry
+        .configure_harnesses(&fixture.socket, &std::env::current_exe().unwrap())
+        .unwrap();
+    registry
+        .inner
+        .observer_started
+        .store(true, Ordering::Release);
+    let binary = fixture.home.join("claude");
+    fs::copy("/bin/sh", &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    registry
+        .request(Request::new(Operation::PaneSpawn {
+            workspace_id: None,
+            window_id: None,
+            expected_revision: None,
+            panes: vec![PaneSpawnEntry {
+                reference: "pane".into(),
+                spec: PaneSpawnSpec {
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        format!("{} -c 'IFS= read -r hold'; :", binary.display()),
+                    ],
+                    cwd: fixture.home.clone(),
+                    home: fixture.home.clone(),
+                    title: None,
+                    isolated_environment: true,
+                    size: Size {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                },
+            }],
+            layout: None,
+        }))
+        .unwrap();
+    let facts = || {
+        let pane = registry.snapshot().unwrap().panes.remove(0);
+        (pane.foreground_cwd, pane.harness)
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !facts().1.is_some_and(|h| h.integration_resolved) {
+        assert!(Instant::now() < deadline, "harness was not observed");
+        registry.observe_processes();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let known = facts();
+    let program = known.1.as_ref().unwrap().pid as i32;
+    let root = registry.running_panes()[0].2.pid;
+    assert_ne!(program, root);
+    let scans = |table: &HashMap<i32, Process>| {
+        let count = std::cell::Cell::new(0);
+        registry.observe_processes_with_options(
+            Some(Arc::new(table.clone())),
+            |panes| {
+                count.set(count.get() + 1);
+                Registry::scan_panes(panes)
+            },
+            true,
+        );
+        assert_eq!(facts(), known);
+        count.get()
+    };
+    let current = proc::snapshot().unwrap();
+    assert_eq!(scans(&current), 0, "a current table needs no second scan");
+
+    let altered = |change: &dyn Fn(&mut HashMap<i32, Process>)| {
+        let mut table = current.clone();
+        change(&mut table);
+        table
+    };
+    for (reason, table) in [
+        ("older than the pane", HashMap::new()),
+        (
+            "older than the program",
+            altered(&|t| {
+                t.remove(&program);
+            }),
+        ),
+        (
+            "root PID used again",
+            altered(&|t| t.get_mut(&root).unwrap().identity.push_str(":other")),
+        ),
+        (
+            "program PID used again",
+            altered(&|t| t.get_mut(&program).unwrap().identity.push_str(":other")),
+        ),
+        (
+            "foreground job changed",
+            altered(&|t| {
+                for pid in [root, program] {
+                    t.get_mut(&pid).unwrap().foreground += 1;
+                }
+            }),
+        ),
+    ] {
+        assert_eq!(scans(&table), 1, "{reason}: a fresh scan must decide");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn table_older_than_the_native_child_does_not_store_its_launchers_directory() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    fs::write(fixture.home.join("test-hold-native"), b"owned fixture").unwrap();
+    registry
+        .configure_harnesses(&fixture.socket, &std::env::current_exe().unwrap())
+        .unwrap();
+    registry
+        .inner
+        .observer_started
+        .store(true, Ordering::Release);
+    let bound = crate::transport::bind(&fixture.socket).unwrap();
+    let server_registry = registry.clone();
+    let _server = ServerGuard {
+        socket: fixture.socket.clone(),
+        worker: Some(thread::spawn(move || bound.serve(server_registry))),
+    };
+    let wrapper = fixture.launcher("claude");
+    let result = registry.request(Request::new(Operation::PaneSpawn { workspace_id: None, window_id: None, expected_revision: None, panes: vec![PaneSpawnEntry { reference: "pane".into(), spec: PaneSpawnSpec {
+        argv: vec![
+            "/bin/sh".into(), "-c".into(),
+            "\"$1\" run claude --ignored --exact registry::capture::tests::managed_peer_fixture --nocapture --test-threads=1; exec sleep 60".into(),
+            "fixture".into(), wrapper.to_str().unwrap().into(),
+        ],
+        cwd: fixture.home.clone(),
+        home: fixture.home.clone(),
+        title: None,
+        isolated_environment: true,
+        size: Size { cols: 80, rows: 24, cell_width: 8, cell_height: 16 },
+    } }], layout: None })).unwrap().into_json().unwrap();
+    let pane_id = result["pane_id"].as_str().unwrap();
+    await_file(&fixture.home.join("native-held"));
+    let old = Arc::new(proc::ownership_snapshot([]).unwrap());
+    fs::write(fixture.home.join("start-native"), b"go").unwrap();
+    await_file(&fixture.home.join("ready.json"));
+
+    let expected = HarnessRecovery {
+        kind: HarnessKind::Claude,
+        conversation_id: "native-two".into(),
+        cwd: fixture.home.join("native-cwd"),
+    };
+    let durable = || read_record(fixture._root.path()).unwrap().unwrap();
+    assert_eq!(durable().recoveries.get(pane_id), Some(&expected));
+    let scans = std::cell::Cell::new(0);
+    registry.observe_processes_with_options(
+        Some(old),
+        |panes| {
+            scans.set(scans.get() + 1);
+            Registry::scan_panes(panes)
+        },
+        true,
+    );
+    registry.flush_directories().unwrap();
+    let saved = durable();
+    assert_eq!(saved.recoveries.get(pane_id), Some(&expected));
+    assert_eq!(saved.automatic.get(pane_id), Some(&expected));
+    assert_eq!(
+        saved.directories.get(pane_id).map(|saved| &saved.cwd),
+        Some(&expected.cwd)
+    );
+    assert_eq!(scans.get(), 1, "a fresh scan must choose the program");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recent_tables_do_not_leave_an_evicted_probe_unresolved() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    registry
+        .configure_harnesses(&fixture.socket, &std::env::current_exe().unwrap())
+        .unwrap();
+    registry
+        .inner
+        .observer_started
+        .store(true, Ordering::Release);
+    let (release, held) = crossbeam_channel::unbounded::<()>();
+    *registry.inner.integration_probe_hook.lock().unwrap() =
+        Some(Arc::new(move |_: &IntegrationProbe| {
+            let _ = held.recv_timeout(Duration::from_secs(8));
+            Some(false)
+        }));
+    // The installed executable is recognized but offers no selector, so a pending
+    // probe and a missing one give the same facts.
+    let binary = fixture.home.join("native/share/claude/versions/2.1.321");
+    registry
+        .request(Request::new(Operation::PaneSpawn {
+            workspace_id: None,
+            window_id: None,
+            expected_revision: None,
+            panes: vec![PaneSpawnEntry {
+                reference: "pane".into(),
+                spec: PaneSpawnSpec {
+                    argv: vec![
+                        binary.to_str().unwrap().into(),
+                        "-c".into(),
+                        "IFS= read -r hold".into(),
+                    ],
+                    cwd: fixture.home.clone(),
+                    home: fixture.home.clone(),
+                    title: None,
+                    isolated_environment: true,
+                    size: Size {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                },
+            }],
+            layout: None,
+        }))
+        .unwrap();
+    let harness = || registry.snapshot().unwrap().panes.remove(0).harness;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pending = loop {
+        registry.observe_processes();
+        if let Some(harness) = harness() {
+            break harness;
+        }
+        assert!(Instant::now() < deadline, "harness was not observed");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(!pending.integration_resolved);
+    assert_eq!(pending.launch_selector, None);
+    let key = IntegrationKey {
+        pane_id: registry.snapshot().unwrap().panes[0].id.clone(),
+        kind: "claude",
+        pid: pending.pid,
+        birth: pending.birth.clone(),
+    };
+    let scans = std::cell::Cell::new(0);
+    let observe_recent = || {
+        scans.set(0);
+        registry.observe_processes_with_options(
+            Some(Arc::new(proc::ownership_snapshot([]).unwrap())),
+            |panes| {
+                scans.set(scans.get() + 1);
+                Registry::scan_panes(panes)
+            },
+            true,
+        );
+        scans.get()
+    };
+    let last_used = || registry.inner.integration_observations.lock().unwrap()[&key].last_used;
+    let used = last_used();
+    assert_eq!(observe_recent(), 0, "a probe known to be pending can wait");
+    assert_eq!(last_used(), used);
+    drop(release);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut cache = registry.inner.integration_observations.lock().unwrap();
+        if cache.get(&key).is_some_and(|entry| !entry.pending) {
+            for index in 1..super::super::MAX_INTEGRATION_OBSERVATIONS {
+                cache.insert(
+                    IntegrationKey {
+                        pane_id: format!("other-{index}"),
+                        ..key.clone()
+                    },
+                    IntegrationObservation {
+                        launch_selector: None,
+                        durable: None,
+                        pending: false,
+                        resolved: true,
+                        last_used: u64::MAX,
+                        started_at: Instant::now(),
+                    },
+                );
+            }
+            break;
+        }
+        drop(cache);
+        assert!(Instant::now() < deadline, "result was not stored");
+        thread::sleep(Duration::from_millis(5));
+    }
+    registry.observe_launch(&key.pane_id, HarnessKind::Claude, 1, "other", None, true);
+    assert!(
+        !registry
+            .inner
+            .integration_observations
+            .lock()
+            .unwrap()
+            .contains_key(&key)
+    );
+    assert_eq!(harness().as_ref(), Some(&pending));
+
+    assert_eq!(observe_recent(), 1, "a lost result is not a pending one");
+    assert!(harness().unwrap().integration_resolved);
 }
 
 #[cfg(target_os = "linux")]

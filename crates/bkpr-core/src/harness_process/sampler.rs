@@ -2,12 +2,18 @@
 use super::*;
 #[cfg(feature = "resource-telemetry")]
 use crate::resource_telemetry::{self, ScanKind};
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 use std::{
     sync::{Arc, Condvar, LazyLock, Mutex},
     thread,
     time::Duration,
 };
 type Table = HashMap<i32, Process>;
+/// Bounds only how late pane discovery can notice something new. A reused table never
+/// withdraws a fact, so this is not a safety limit.
+#[cfg(target_os = "linux")]
+const REUSE: Duration = Duration::from_millis(400);
 #[derive(Default)]
 struct State {
     active: usize,
@@ -15,6 +21,9 @@ struct State {
     completed: u64,
     table: Option<Arc<Table>>,
     error: Option<String>,
+    /// The last periodic table and when its scan began, for pane discovery only.
+    #[cfg(target_os = "linux")]
+    periodic: Option<(Instant, Arc<Table>)>,
 }
 struct Sampler {
     state: Mutex<State>,
@@ -70,6 +79,18 @@ fn published(state: &State) -> Result<Arc<Table>> {
         .clone()
         .ok_or_else(|| anyhow::anyhow!("initial process observation pending"))
 }
+/// The last periodic ownership table, while recent. It can predate a pane or a reused PID:
+/// never a source of absence, launch authority or signal targets.
+#[cfg(target_os = "linux")]
+pub(crate) fn recent_ownership_table() -> Option<Arc<Table>> {
+    let sampler = shared().ok()?;
+    let state = sampler.state.lock().unwrap();
+    state
+        .periodic
+        .as_ref()
+        .filter(|(started, _)| started.elapsed() < REUSE)
+        .map(|(_, table)| table.clone())
+}
 /// Explicit lifecycle barriers coalesce into the same worker scan. Not an input path API.
 pub(crate) fn fresh_snapshot() -> Result<Arc<Table>> {
     let sampler = shared()?;
@@ -104,15 +125,22 @@ fn sample(sampler: Arc<Sampler>) {
     loop {
         let mut state = sampler.state.lock().unwrap();
         while state.active == 0 {
+            #[cfg(target_os = "linux")]
+            {
+                state.periodic = None;
+            }
             state = sampler.wake.wait(state).unwrap();
         }
         let requested = state.requested;
         #[cfg(target_os = "linux")]
         let periodic = requested == state.completed;
         drop(state);
+        #[cfg(target_os = "linux")]
+        let mut reusable = None;
         // All procfs/libproc work happens outside the publication mutex.
         #[cfg(target_os = "linux")]
         let result = if periodic {
+            let started = Instant::now();
             #[cfg(feature = "resource-telemetry")]
             let owned = resource_telemetry::scan(
                 ScanKind::OwnershipScoped,
@@ -124,8 +152,9 @@ fn sample(sampler: Arc<Sampler>) {
             #[cfg(not(feature = "resource-telemetry"))]
             let owned =
                 crate::process_tree::sample_owned().or_else(|_| super::platform::snapshot());
-            if let Ok(table) = &owned {
-                crate::process_tree::observe_sample(table);
+            if let Ok(table) = owned {
+                crate::process_tree::observe_sample(&table);
+                reusable = Some((started, Arc::new(table)));
             }
             None
         } else {
@@ -138,6 +167,10 @@ fn sample(sampler: Arc<Sampler>) {
             crate::process_tree::observe_sample(table);
         }
         let mut state = sampler.state.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        if periodic {
+            state.periodic = reusable;
+        }
         if let Some(result) = result {
             match result {
                 Ok(table) => {
@@ -171,7 +204,7 @@ fn lifecycle_snapshot() -> Result<Table> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::{process::Command, time::Instant};
+    use std::process::Command;
     #[test]
     fn lifecycle_samples_keep_zombies_while_direct_capture_liveness_rejects_them() {
         let _lease = ObservationLease::acquire().unwrap();

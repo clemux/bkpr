@@ -31,6 +31,27 @@ pub(super) fn end_native(state: &mut State, id: &str, kind: HarnessKind, convers
     }
 }
 
+enum Step {
+    Keep,
+    Withdraw,
+    Store,
+}
+
+/// Whether queueing this observation would leave everything as it is.
+pub(super) fn settled(
+    state: &State,
+    id: &str,
+    pane: &Pane,
+    cwd: &Path,
+    native: Option<(HarnessKind, &str)>,
+) -> bool {
+    match step(state, id, pane, cwd, native) {
+        Step::Keep => true,
+        Step::Withdraw => !state.pending_directories.contains_key(id),
+        Step::Store => false,
+    }
+}
+
 pub(super) fn queue(
     state: &mut State,
     id: &str,
@@ -38,6 +59,31 @@ pub(super) fn queue(
     cwd: &Path,
     native: Option<(HarnessKind, &str)>,
 ) {
+    match step(state, id, pane, cwd, native) {
+        Step::Keep => {}
+        Step::Withdraw => {
+            state.pending_directories.remove(id);
+        }
+        Step::Store => {
+            state.pending_directories.insert(
+                id.to_owned(),
+                Pending {
+                    pane: pane.clone(),
+                    cwd: cwd.to_owned(),
+                    native: native.map(|(kind, conversation)| (kind, conversation.to_owned())),
+                },
+            );
+        }
+    }
+}
+
+fn step(
+    state: &State,
+    id: &str,
+    pane: &Pane,
+    cwd: &Path,
+    native: Option<(HarnessKind, &str)>,
+) -> Step {
     if validate(cwd).is_err()
         || state.durability_error.is_some()
         || state.resuming.contains_key(id)
@@ -46,7 +92,7 @@ pub(super) fn queue(
             .get(id)
             .is_none_or(|current| !Arc::ptr_eq(&current.shared, &pane.shared))
     {
-        return;
+        return Step::Keep;
     }
     let persisted = state
         .record
@@ -77,8 +123,7 @@ pub(super) fn queue(
         _ => true,
     };
     if persisted == Some(cwd) && !role_changed {
-        state.pending_directories.remove(id);
-        return;
+        return Step::Withdraw;
     }
     if state.pending_directories.get(id).is_some_and(|pending| {
         Arc::ptr_eq(&pending.pane.shared, &pane.shared)
@@ -89,16 +134,9 @@ pub(super) fn queue(
                 .map(|(kind, conversation)| (*kind, conversation.as_str()))
                 == native
     }) {
-        return;
+        return Step::Keep;
     }
-    state.pending_directories.insert(
-        id.to_owned(),
-        Pending {
-            pane: pane.clone(),
-            cwd: cwd.to_owned(),
-            native: native.map(|(kind, conversation)| (kind, conversation.to_owned())),
-        },
-    );
+    Step::Store
 }
 
 impl Registry {

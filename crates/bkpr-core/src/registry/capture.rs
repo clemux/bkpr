@@ -10,7 +10,7 @@ mod native_status;
 /// What a process table can prove about a pane's foreground program.
 #[derive(Clone, Copy, PartialEq)]
 enum View {
-    /// Read some time ago for another purpose: confirms, never withdraws.
+    /// Read some time ago for another purpose: confirms what is known, writes nothing.
     Recent,
     /// Read now, but may omit processes: cannot withdraw a harness.
     Scoped,
@@ -795,11 +795,6 @@ impl Registry {
         expected_capture_version: Option<u64>,
         view: View,
     ) -> Result<bool> {
-        // The pane may be newer than a recent table, or its program may have changed since.
-        // A program is only published after its whole lineage has been read again.
-        if view == View::Recent && cwd.is_none() {
-            return Ok(false);
-        }
         let _transaction = self.inner.transaction.lock().unwrap();
         let mut notification_capture = pane.shared.notification_capture.lock().unwrap();
         let mut state = self.inner.state.lock().unwrap();
@@ -844,6 +839,15 @@ impl Registry {
             .position(|p| p.id == id && p.status == PaneStatus::Running)
             .context("pane execution ended")?;
         let info = &state.record.registry.panes[index];
+        // A recent table can miss a program that has started since, so even a live choice
+        // from it may be the wrong one. Only a fresh scan may change or store anything.
+        if view == View::Recent {
+            return Ok(info.foreground_cwd == cwd
+                && info.harness == harness
+                && cwd
+                    .as_deref()
+                    .is_some_and(|cwd| directories::settled(&state, id, pane, cwd, native)));
+        }
         let notification_changed = info.harness.as_ref().map(|h| {
             (
                 h.kind,
@@ -1342,7 +1346,7 @@ impl Registry {
                         p.pid as u32,
                         &p.identity,
                         Some(&cwd),
-                        probe_integration,
+                        probe_integration && view != View::Recent,
                     )
                 } else {
                     (None, None, true)

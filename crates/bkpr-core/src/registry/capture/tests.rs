@@ -160,6 +160,10 @@ fn managed_peer_fixture() {
         "fixture must exercise the installer executable, not a named hard link"
     );
     let nested = home.join("nested/claude");
+    if home.join("test-hold-native").exists() {
+        fs::write(home.join("native-held"), b"launcher alone").unwrap();
+        await_file(&home.join("start-native"));
+    }
     // Keep the native process stable by the time the parent samples the OSC
     // report. A replacement binding must not inherit an earlier report.
     let mut child = ChildGuard(Command::new(&native)
@@ -1423,6 +1427,71 @@ fn recent_ownership_table_confirms_programs_but_never_withdraws_them() {
     ] {
         assert_eq!(scans(&table), 1, "{reason}: a fresh scan must decide");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn table_older_than_the_native_child_does_not_store_its_launchers_directory() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    fs::write(fixture.home.join("test-hold-native"), b"owned fixture").unwrap();
+    registry
+        .configure_harnesses(&fixture.socket, &std::env::current_exe().unwrap())
+        .unwrap();
+    registry
+        .inner
+        .observer_started
+        .store(true, Ordering::Release);
+    let bound = crate::transport::bind(&fixture.socket).unwrap();
+    let server_registry = registry.clone();
+    let _server = ServerGuard {
+        socket: fixture.socket.clone(),
+        worker: Some(thread::spawn(move || bound.serve(server_registry))),
+    };
+    let wrapper = fixture.launcher("claude");
+    let result = registry.request(Request::new(Operation::PaneSpawn { workspace_id: None, window_id: None, expected_revision: None, panes: vec![PaneSpawnEntry { reference: "pane".into(), spec: PaneSpawnSpec {
+        argv: vec![
+            "/bin/sh".into(), "-c".into(),
+            "\"$1\" run claude --ignored --exact registry::capture::tests::managed_peer_fixture --nocapture --test-threads=1; exec sleep 60".into(),
+            "fixture".into(), wrapper.to_str().unwrap().into(),
+        ],
+        cwd: fixture.home.clone(),
+        home: fixture.home.clone(),
+        title: None,
+        isolated_environment: true,
+        size: Size { cols: 80, rows: 24, cell_width: 8, cell_height: 16 },
+    } }], layout: None })).unwrap().into_json().unwrap();
+    let pane_id = result["pane_id"].as_str().unwrap();
+    await_file(&fixture.home.join("native-held"));
+    let old = Arc::new(proc::ownership_snapshot([]).unwrap());
+    fs::write(fixture.home.join("start-native"), b"go").unwrap();
+    await_file(&fixture.home.join("ready.json"));
+
+    let expected = HarnessRecovery {
+        kind: HarnessKind::Claude,
+        conversation_id: "native-two".into(),
+        cwd: fixture.home.join("native-cwd"),
+    };
+    let durable = || read_record(fixture._root.path()).unwrap().unwrap();
+    assert_eq!(durable().recoveries.get(pane_id), Some(&expected));
+    let scans = std::cell::Cell::new(0);
+    registry.observe_processes_with_options(
+        Some(old),
+        |panes| {
+            scans.set(scans.get() + 1);
+            Registry::scan_panes(panes)
+        },
+        true,
+    );
+    registry.flush_directories().unwrap();
+    let saved = durable();
+    assert_eq!(saved.recoveries.get(pane_id), Some(&expected));
+    assert_eq!(saved.automatic.get(pane_id), Some(&expected));
+    assert_eq!(
+        saved.directories.get(pane_id).map(|saved| &saved.cwd),
+        Some(&expected.cwd)
+    );
+    assert_eq!(scans.get(), 1, "a fresh scan must choose the program");
 }
 
 #[cfg(target_os = "linux")]

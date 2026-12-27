@@ -48,17 +48,22 @@ pub(super) fn submitted(hook: &Value) {
     let Some(relay) = std::env::var_os(RELAY).map(PathBuf::from) else {
         return;
     };
-    if !private(&relay) {
-        return;
-    }
     if let Ok(token) = std::env::var("BKPR_CAPTURE_TOKEN") {
         tell(&relay, &json!({"secret":token}));
     }
-    if let Some(message) = std::env::var("TRACEPARENT")
-        .ok()
-        .and_then(|turn| pair(&super::claude_inbox::directory().ok()?, hook, &turn))
-    {
-        tell(&relay, &message);
+    if let (Ok(turn), Ok(directory)) = (
+        std::env::var("TRACEPARENT"),
+        super::claude_inbox::directory(),
+    ) {
+        took(&relay, &directory, hook, &turn);
+    }
+}
+
+/// Keep which turn is under way and use up the offer also while no relay listens: once it is
+/// back, a later wake would otherwise go to the wrong turn.
+fn took(relay: &Path, directory: &Path, hook: &Value, turn: &str) {
+    if let Some(message) = pair(directory, hook, turn) {
+        tell(relay, &message);
     }
 }
 
@@ -96,6 +101,9 @@ fn pair(directory: &Path, hook: &Value, turn: &str) -> Option<Value> {
 }
 
 fn tell(relay: &Path, message: &Value) {
+    if !private(relay) {
+        return;
+    }
     let Ok(socket) = UnixDatagram::unbound() else {
         return;
     };
@@ -107,6 +115,7 @@ fn tell(relay: &Path, message: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     const WAKE: &str = "00-11111111111111111111111111111111-2222222222222222-01";
     const TURN_A: &str = "00-33333333333333333333333333333333-4444444444444444-01";
@@ -152,12 +161,39 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_that_was_down_gets_later_wakes_right() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path();
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let relay = directory.join("relay");
+        let typed = json!({"prompt":"Water the garden"});
+        took(&relay, directory, &typed, TURN_A);
+        keep(directory, "missed", Some(WAKE));
+        took(&relay, directory, &prompt("missed"), TURN_A);
+
+        let socket = UnixDatagram::bind(&relay).unwrap();
+        fs::set_permissions(&relay, fs::Permissions::from_mode(0o700)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        took(&relay, directory, &prompt("missed"), TURN_B);
+        let mut buffer = [0; 1024];
+        assert!(socket.recv(&mut buffer).is_err(), "an offer used before");
+        keep(directory, "next", Some(WAKE));
+        took(&relay, directory, &prompt("next"), TURN_B);
+        let length = socket.recv(&mut buffer).unwrap();
+        let said: Value = serde_json::from_slice(&buffer[..length]).unwrap();
+        assert_eq!(
+            (&said["turn"], &said["joined"]),
+            (&json!(TURN_B), &json!(true))
+        );
+    }
+
+    #[test]
     fn the_token_goes_only_to_a_socket_that_is_private() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let allow = |path: &Path, mode| {
             fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
         };
+        allow(directory.path(), 0o700);
         let relay = directory.path().join("relay");
         assert!(!private(&relay));
         let _socket = UnixDatagram::bind(&relay).unwrap();

@@ -87,3 +87,5 @@ Installation leases serialize Bkpr writers, not native applications. Sync files 
 ## Verification
 
 Use the checkout's incremental Cargo target, eight jobs and root instructions. Preserve public executables serving live sessions; freeze matching private debug binaries for native fixtures. Native installation tests use private HOME/XDG, verified raw native executables and fake loopback providers, with no approval seeding or real credentials. Run permission-sensitive tests as the actual host user. A successful configuration write is not proof a native extension loaded or a conversation bound; verify the actual native path and report restart/trust requirements honestly.
+
+`harness/claude_trace.rs` tells an optional local relay (`BKPR_TRACE_RELAY`, a Unix datagram socket) which Claude turn took a traced wake, and gives it the launch's capture token so that it can remove it from Claude's telemetry. Without that variable it reads, keeps and sends nothing. It never blocks or fails a wake or a prompt hook, and never carries prompt text.

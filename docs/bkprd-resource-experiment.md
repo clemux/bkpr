@@ -143,8 +143,10 @@ admission through dispatch, durable commit or receipt replay, and the reply
 write. `native_authenticated` follows registered user or managed launch
 admission, before channel validation and routing. Channel authorization and
 commit keep their own checks. System events do not produce post spans.
-A sampled wake claim links to the sampled commits that supplied its
-exact messages and binding. Claim and outcome spans mark committed transitions.
+A sampled wake claim is a child of the sampled commit of the post addressed to
+the recipient, or else of the newest, and links to the other sampled commits that
+supplied its exact messages and binding. The native wake notification carries the
+claim's `traceparent`; the pointer given to the harness does not. Claim and outcome spans mark committed transitions.
 An exact native settlement can produce a child of its sampled claim. Expiry
 during reclamation, binding retirement, replacement and recovery count each
 batch settled as unknown, without inferring a native reply or emitting a child.

@@ -114,13 +114,7 @@ impl WakeLinks {
         }
         prune(&mut self.claims);
         let producers = self.take_producers(claim.recipient, messages);
-        // The wake belongs to the post addressed to the recipient, or else to the newest.
-        let Some(cause) = producers
-            .iter()
-            .find(|(message, _)| addressed == Some(message.as_ref()))
-            .or(producers.last())
-            .map(|(_, span)| span.clone())
-        else {
+        let Some(cause) = cause(&producers, addressed).cloned() else {
             return;
         };
         let Some(mut span) = tracing.start(
@@ -241,6 +235,18 @@ impl WakeLinks {
     }
 }
 
+/// The post a wake belongs to: the one addressed to the recipient, or else the newest.
+fn cause<'a>(
+    producers: &'a [(MessageId, SpanContext)],
+    addressed: Option<&str>,
+) -> Option<&'a SpanContext> {
+    producers
+        .iter()
+        .find(|(message, _)| addressed == Some(message.as_ref()))
+        .or(producers.last())
+        .map(|(_, span)| span)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +306,19 @@ mod tests {
             ),
             vec![(second.clone(), context(2))],
         );
+    }
+
+    #[test]
+    fn a_wake_belongs_to_the_addressed_post_or_else_the_newest() {
+        let posts = ["first", "second", "third"]
+            .into_iter()
+            .zip(1..)
+            .map(|(id, tag)| (MessageId(id.into()), context(tag)))
+            .collect::<Vec<_>>();
+        assert_eq!(cause(&posts, Some("second")), Some(&context(2)));
+        assert_eq!(cause(&posts, Some("untraced")), Some(&context(3)));
+        assert_eq!(cause(&posts, None), Some(&context(3)));
+        assert_eq!(cause(&[], None), None);
     }
 
     #[test]

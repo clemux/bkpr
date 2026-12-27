@@ -1345,6 +1345,7 @@ table Request {
   supports_graphical_panes:bool;
   supports_authority_failure:bool;
   supports_chat_panes:bool;
+  traceparent:[ubyte];
 }
 table OptionalPayload { value:Payload (required); }
 table OptionalFailure { value:RequestFailure (required); }

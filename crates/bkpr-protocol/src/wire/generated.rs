@@ -152435,7 +152435,9 @@ pub struct Request{
         /// The field `supports_authority_failure` in the table `Request`
         pub supports_authority_failure: bool,
         /// The field `supports_chat_panes` in the table `Request`
-        pub supports_chat_panes: bool,}
+        pub supports_chat_panes: bool,
+        /// The field `traceparent` in the table `Request`
+        pub traceparent: ::core::option::Option<::planus::alloc::vec::Vec<u8>>,}
 
 
 
@@ -152454,14 +152456,15 @@ impl Request {
         field_supports_graphical_panes: impl ::planus::WriteAsDefault<bool, bool>,
         field_supports_authority_failure: impl ::planus::WriteAsDefault<bool, bool>,
         field_supports_chat_panes: impl ::planus::WriteAsDefault<bool, bool>,
+        field_traceparent: impl ::planus::WriteAsOptional<::planus::Offset<[u8]>>,
         
-    ) -> ::planus::Offset<Self> {let prepared_version = field_version.prepare(builder, &0);let prepared_operation = field_operation.prepare(builder);let prepared_supports_graphical_panes = field_supports_graphical_panes.prepare(builder, &false);let prepared_supports_authority_failure = field_supports_authority_failure.prepare(builder, &false);let prepared_supports_chat_panes = field_supports_chat_panes.prepare(builder, &false);
+    ) -> ::planus::Offset<Self> {let prepared_version = field_version.prepare(builder, &0);let prepared_operation = field_operation.prepare(builder);let prepared_supports_graphical_panes = field_supports_graphical_panes.prepare(builder, &false);let prepared_supports_authority_failure = field_supports_authority_failure.prepare(builder, &false);let prepared_supports_chat_panes = field_supports_chat_panes.prepare(builder, &false);let prepared_traceparent = field_traceparent.prepare(builder);
 
-        let mut table_writer: ::planus::table_writer::TableWriter::<16> = ::core::default::Default::default();
-        if prepared_version.is_some() {table_writer.write_entry::<u32>(0);}table_writer.write_entry::<::planus::Offset<self::Operation>>(2);table_writer.write_entry::<u8>(1);if prepared_supports_graphical_panes.is_some() {table_writer.write_entry::<bool>(3);}if prepared_supports_authority_failure.is_some() {table_writer.write_entry::<bool>(4);}if prepared_supports_chat_panes.is_some() {table_writer.write_entry::<bool>(5);}
+        let mut table_writer: ::planus::table_writer::TableWriter::<18> = ::core::default::Default::default();
+        if prepared_version.is_some() {table_writer.write_entry::<u32>(0);}table_writer.write_entry::<::planus::Offset<self::Operation>>(2);if prepared_traceparent.is_some() {table_writer.write_entry::<::planus::Offset<[u8]>>(6);}table_writer.write_entry::<u8>(1);if prepared_supports_graphical_panes.is_some() {table_writer.write_entry::<bool>(3);}if prepared_supports_authority_failure.is_some() {table_writer.write_entry::<bool>(4);}if prepared_supports_chat_panes.is_some() {table_writer.write_entry::<bool>(5);}
 
         unsafe {
-            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_version) = prepared_version {object_writer.write::<_, _, 4>(&prepared_version);}object_writer.write::<_, _, 4>(&prepared_operation.offset());object_writer.write::<_, _, 1>(&prepared_operation.tag());if let ::core::option::Option::Some(prepared_supports_graphical_panes) = prepared_supports_graphical_panes {object_writer.write::<_, _, 1>(&prepared_supports_graphical_panes);}if let ::core::option::Option::Some(prepared_supports_authority_failure) = prepared_supports_authority_failure {object_writer.write::<_, _, 1>(&prepared_supports_authority_failure);}if let ::core::option::Option::Some(prepared_supports_chat_panes) = prepared_supports_chat_panes {object_writer.write::<_, _, 1>(&prepared_supports_chat_panes);}
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_version) = prepared_version {object_writer.write::<_, _, 4>(&prepared_version);}object_writer.write::<_, _, 4>(&prepared_operation.offset());if let ::core::option::Option::Some(prepared_traceparent) = prepared_traceparent {object_writer.write::<_, _, 4>(&prepared_traceparent);}object_writer.write::<_, _, 1>(&prepared_operation.tag());if let ::core::option::Option::Some(prepared_supports_graphical_panes) = prepared_supports_graphical_panes {object_writer.write::<_, _, 1>(&prepared_supports_graphical_panes);}if let ::core::option::Option::Some(prepared_supports_authority_failure) = prepared_supports_authority_failure {object_writer.write::<_, _, 1>(&prepared_supports_authority_failure);}if let ::core::option::Option::Some(prepared_supports_chat_panes) = prepared_supports_chat_panes {object_writer.write::<_, _, 1>(&prepared_supports_chat_panes);}
                 
             });
         }builder.current_offset()
@@ -152510,6 +152513,10 @@ impl ::planus::WriteAsOffset<Request> for Request {
         
             
             self.supports_chat_panes,
+            
+        
+            
+            &self.traceparent,
             
         
         )
@@ -152847,6 +152854,110 @@ impl<
     
 }
 
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+> RequestBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+    )
+>
+{
+    /// Setter for the [`traceparent` field](Request#structfield.traceparent).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn traceparent<T5>(self, value: T5) -> RequestBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+    )>
+    where T5: ::planus::WriteAsOptional<::planus::Offset<[u8]>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+        ) = self.0;RequestBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`traceparent` field](Request#structfield.traceparent) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn traceparent_as_null(self) -> RequestBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+        (),
+    )>
+    {
+        self.traceparent(())
+    }
+    
+}
+
 
 
 impl<
@@ -152861,6 +152972,8 @@ impl<
     
         T4,
     
+        T5,
+    
 > RequestBuilder<(
     
         T0,
@@ -152872,6 +152985,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [Request].
@@ -152895,6 +153010,8 @@ impl<
     
         T4: ::planus::WriteAsDefault<bool, bool>,
     
+        T5: ::planus::WriteAsOptional<::planus::Offset<[u8]>>,
+    
 > ::planus::WriteAs<::planus::Offset<Request>> for RequestBuilder<(
     
         T0,
@@ -152906,6 +153023,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     type Prepared = ::planus::Offset<Request>;
@@ -152928,6 +153047,8 @@ impl<
     
         T4: ::planus::WriteAsDefault<bool, bool>,
     
+        T5: ::planus::WriteAsOptional<::planus::Offset<[u8]>>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<Request>> for RequestBuilder<(
     
         T0,
@@ -152939,6 +153060,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     type Prepared = ::planus::Offset<Request>;
@@ -152961,6 +153084,8 @@ impl<
     
         T4: ::planus::WriteAsDefault<bool, bool>,
     
+        T5: ::planus::WriteAsOptional<::planus::Offset<[u8]>>,
+    
 > ::planus::WriteAsOffset<Request> for RequestBuilder<(
     
         T0,
@@ -152972,6 +153097,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     #[inline]
@@ -152989,6 +153116,8 @@ impl<
             
                 v4,
             
+                v5,
+            
         ) = &self.0;Request::create(
             builder,
             
@@ -153001,6 +153130,8 @@ impl<
                 v3,
             
                 v4,
+            
+                v5,
             
         )
     }
@@ -153080,12 +153211,27 @@ impl<'a> RequestRef<'a> {
             
         }
     
+        /// Getter for the [`traceparent` field](Request#structfield.traceparent).
+        #[inline]
+        pub fn traceparent(&self) -> ::planus::Result<::core::option::Option<&'a [u8]>> {
+            
+            
+              
+              self.0.access(6, "Request", "traceparent")
+              
+            
+            
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for RequestRef<'a> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         let mut f = f.debug_struct("RequestRef");
-        f.field("version", &self.version());f.field("operation", &self.operation());f.field("supports_graphical_panes", &self.supports_graphical_panes());f.field("supports_authority_failure", &self.supports_authority_failure());f.field("supports_chat_panes", &self.supports_chat_panes());
+        f.field("version", &self.version());f.field("operation", &self.operation());f.field("supports_graphical_panes", &self.supports_graphical_panes());f.field("supports_authority_failure", &self.supports_authority_failure());f.field("supports_chat_panes", &self.supports_chat_panes());if let ::core::option::Option::Some(field_traceparent) = self.traceparent().transpose() {
+                f.field("traceparent", &field_traceparent);
+            }
         f.finish()
     }
 }
@@ -153098,7 +153244,7 @@ impl<'a> ::core::convert::TryFrom<RequestRef<'a>> for Request {
     fn try_from(value: RequestRef<'a>) -> ::planus::Result<Self> {
 
         ::core::result::Result::Ok(Self {
-            version: ::core::convert::TryInto::try_into(value.version()?)?,operation: ::core::convert::TryInto::try_into(value.operation()?)?,supports_graphical_panes: ::core::convert::TryInto::try_into(value.supports_graphical_panes()?)?,supports_authority_failure: ::core::convert::TryInto::try_into(value.supports_authority_failure()?)?,supports_chat_panes: ::core::convert::TryInto::try_into(value.supports_chat_panes()?)?,
+            version: ::core::convert::TryInto::try_into(value.version()?)?,operation: ::core::convert::TryInto::try_into(value.operation()?)?,supports_graphical_panes: ::core::convert::TryInto::try_into(value.supports_graphical_panes()?)?,supports_authority_failure: ::core::convert::TryInto::try_into(value.supports_authority_failure()?)?,supports_chat_panes: ::core::convert::TryInto::try_into(value.supports_chat_panes()?)?,traceparent: value.traceparent()?.map(|v| v.to_vec()),
         })
     }
 }
@@ -153168,7 +153314,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestRef<'a> {
 /// The table `OptionalPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1349`
+/// * Table `OptionalPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1350`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -153463,7 +153609,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalPayloadRef<'a> {
 /// The table `OptionalFailure` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:1350`
+/// * Table `OptionalFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:1351`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -153758,7 +153904,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalFailureRef<'a> {
 /// The table `Response` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Response` in the file `crates/bkpr-protocol/src/wire/native.fbs:1351`
+/// * Table `Response` in the file `crates/bkpr-protocol/src/wire/native.fbs:1352`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -154554,7 +154700,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ResponseRef<'a> {
 /// The table `ChannelMentionSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1353`
+/// * Table `ChannelMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1354`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -155061,7 +155207,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMentionSpanRef<'a> {
 /// The table `ChannelResolvedMentionSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResolvedMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1358`
+/// * Table `ChannelResolvedMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1359`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize

@@ -577,6 +577,7 @@ mod tests {
             false,
             false,
             false,
+            (),
         );
         let err = wire::decode_request(b.finish(root, None)).unwrap_err();
         assert!(format!("{err:#}").contains("outside the source pixels"));

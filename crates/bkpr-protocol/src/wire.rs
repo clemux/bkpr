@@ -20,6 +20,7 @@ mod push;
 mod roles;
 #[cfg(test)]
 mod tests;
+mod traceparent;
 mod types;
 mod usage;
 mod value;
@@ -33,6 +34,7 @@ use anyhow::{Result, ensure};
 pub use framing::*;
 use generated::native_wire as g;
 use planus::{Builder, ReadAsRoot};
+pub use traceparent::Traceparent;
 
 const MAX_NATIVE_DEPTH: usize = 128;
 
@@ -102,6 +104,16 @@ pub struct ReplySupport {
     /// The reply may carry typed evidence of lost authority.
     pub authority_failure: bool,
 }
+
+/// Per-request transport metadata, separate from the operation and its durable identity.
+#[derive(Clone, Copy, Default)]
+pub struct RequestMetadata {
+    /// Reply formats accepted by this caller.
+    pub reply_support: ReplySupport,
+    /// Untrusted parent to consider only after authorizing the request.
+    pub traceparent: Option<Traceparent>,
+}
+
 impl Codec {
     /// Create an encoder with empty reusable storage.
     pub fn new() -> Self {
@@ -140,25 +152,21 @@ impl Codec {
 
     /// Encode an unframed request, rejecting unsupported versions or exceeded codec limits.
     pub fn encode_request(&mut self, request: &Request) -> Result<&[u8]> {
+        self.encode_request_with_traceparent(request, None)
+    }
+
+    /// Like [`Self::encode_request`], with a best-effort parent for this request only.
+    /// The parent is omitted near a frame size or admission boundary.
+    pub fn encode_request_with_traceparent(
+        &mut self,
+        request: &Request,
+        traceparent: Option<Traceparent>,
+    ) -> Result<&[u8]> {
         ensure!(
             request.version == PROTOCOL_VERSION,
             "unsupported native request version"
         );
-        self.builder.clear();
-        let mut budget = Budget::new(MAX_REQUEST);
-        let operation =
-            operations::write_operation(&mut self.builder, &request.operation, &mut budget, 0)?;
-        let root = g::Request::create(
-            &mut self.builder,
-            request.version,
-            operation,
-            self.reply_support.graphical_panes,
-            self.reply_support.authority_failure,
-            self.reply_support.chat_panes,
-        );
-        let bytes = self.builder.finish(root, None);
-        ensure!(bytes.len() <= MAX_REQUEST, "native request size limit");
-        Ok(bytes)
+        self.encode_operation(None, &request.operation, traceparent)
     }
 
     /// Encode an authenticated client operation from borrowed authority and operation fields.
@@ -168,24 +176,61 @@ impl Codec {
         authority: &ClientAuthority,
         request: &Operation,
     ) -> Result<&[u8]> {
-        self.builder.clear();
-        let mut budget = Budget::new(MAX_REQUEST);
-        let authority =
-            types::write_client_authority(&mut self.builder, authority, &mut budget, 1)?;
-        let operation = operations::write_operation(&mut self.builder, request, &mut budget, 1)?;
-        let client = g::OperationClient::create(&mut self.builder, authority, operation);
-        let operation = g::Operation::create_operation_client(&mut self.builder, client);
-        let root = g::Request::create(
-            &mut self.builder,
-            PROTOCOL_VERSION,
-            operation,
-            self.reply_support.graphical_panes,
-            self.reply_support.authority_failure,
-            self.reply_support.chat_panes,
-        );
-        let bytes = self.builder.finish(root, None);
-        ensure!(bytes.len() <= MAX_REQUEST, "native request size limit");
-        Ok(bytes)
+        self.encode_client_request_with_traceparent(authority, request, None)
+    }
+
+    /// Like [`Self::encode_client_request`], with the same best-effort parent as
+    /// [`Self::encode_request_with_traceparent`].
+    pub fn encode_client_request_with_traceparent(
+        &mut self,
+        authority: &ClientAuthority,
+        request: &Operation,
+        traceparent: Option<Traceparent>,
+    ) -> Result<&[u8]> {
+        self.encode_operation(Some(authority), request, traceparent)
+    }
+
+    fn encode_operation(
+        &mut self,
+        authority: Option<&ClientAuthority>,
+        request: &Operation,
+        mut traceparent: Option<Traceparent>,
+    ) -> Result<&[u8]> {
+        loop {
+            self.builder.clear();
+            let mut budget = Budget::new(MAX_REQUEST);
+            let operation = if let Some(authority) = authority {
+                let authority =
+                    types::write_client_authority(&mut self.builder, authority, &mut budget, 1)?;
+                let operation =
+                    operations::write_operation(&mut self.builder, request, &mut budget, 1)?;
+                let client = g::OperationClient::create(&mut self.builder, authority, operation);
+                g::Operation::create_operation_client(&mut self.builder, client)
+            } else {
+                operations::write_operation(&mut self.builder, request, &mut budget, 0)?
+            };
+            // Before the root is written the operation alone is a lower bound on
+            // the plain frame. Rebuild without metadata only at a possible crossing.
+            let may_be_small = self.builder.len() <= MAX_SMALL_REQUEST;
+            let root = g::Request::create(
+                &mut self.builder,
+                PROTOCOL_VERSION,
+                operation,
+                self.reply_support.graphical_panes,
+                self.reply_support.authority_failure,
+                self.reply_support.chat_panes,
+                traceparent.map(Traceparent::encode),
+            );
+            let size = self.builder.finish(root, None).len();
+            if traceparent.is_some()
+                && (size > MAX_REQUEST || (may_be_small && size > MAX_SMALL_REQUEST))
+            {
+                traceparent = None;
+                continue;
+            }
+            ensure!(size <= MAX_REQUEST, "native request size limit");
+            return Ok(self.builder.as_slice());
+        }
     }
 
     /// Encode an unframed response, rejecting unsupported versions or exceeded codec limits.
@@ -316,13 +361,23 @@ pub fn decode_request_with_reply_support(
     bytes: &[u8],
     charge: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<(Request, ReplySupport)> {
+    decode_request_with_metadata(bytes, charge)
+        .map(|(request, metadata)| (request, metadata.reply_support))
+}
+
+/// Decode and charge an owned request, ignoring malformed optional tracing metadata.
+/// Required fields, reply capabilities and allocation limits are still enforced.
+pub fn decode_request_with_metadata(
+    bytes: &[u8],
+    charge: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<(Request, RequestMetadata)> {
     decode_request_inner(bytes, Some(charge))
 }
 
 fn decode_request_inner(
     bytes: &[u8],
     charge: Option<&mut dyn FnMut(usize) -> Result<()>>,
-) -> Result<(Request, ReplySupport)> {
+) -> Result<(Request, RequestMetadata)> {
     ensure!(bytes.len() <= MAX_REQUEST, "native request size limit");
     let root = g::RequestRef::read_as_root(bytes)?;
     let version = root.version()?;
@@ -335,10 +390,17 @@ fn decode_request_inner(
     let operation = operations::read_operation(root.operation()?, &mut budget, 0)?;
     Ok((
         Request { version, operation },
-        ReplySupport {
-            graphical_panes: root.supports_graphical_panes()?,
-            authority_failure: root.supports_authority_failure()?,
-            chat_panes: root.supports_chat_panes()?,
+        RequestMetadata {
+            reply_support: ReplySupport {
+                graphical_panes: root.supports_graphical_panes()?,
+                authority_failure: root.supports_authority_failure()?,
+                chat_panes: root.supports_chat_panes()?,
+            },
+            traceparent: root
+                .traceparent()
+                .ok()
+                .flatten()
+                .and_then(Traceparent::parse),
         },
     ))
 }

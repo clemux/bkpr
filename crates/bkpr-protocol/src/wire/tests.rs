@@ -353,6 +353,7 @@ fn push_requests_are_structural_and_reject_invalid_revisions() {
         false,
         false,
         false,
+        (),
     );
     let bytes = builder.finish(request, None).to_vec();
     assert!(decode_request(&bytes).is_err());
@@ -485,6 +486,7 @@ fn notification_validation_applies_to_both_encoder_and_untrusted_structural_deco
             false,
             false,
             false,
+            (),
         );
         builder.finish(root, None).to_vec()
     }
@@ -1811,7 +1813,7 @@ fn malformed_native_frame_rejects_unknown_wake_policy_tags() {
     let request = g::ChannelRequest::create_channel_request_set_settings(&mut b, update);
     let channels = g::OperationChannels::create(&mut b, request, true, true);
     let operation = g::Operation::create_operation_channels(&mut b, channels);
-    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false, ());
     let body = b.finish(root, None);
     let (_, operation) = root_field(body, 2);
     let (_, request) = table_field(body, indirect(body, operation), 1);
@@ -2091,6 +2093,7 @@ fn accounted_request_decode_bounds_owned_expansion_without_rejecting_small_contr
         false,
         false,
         false,
+        (),
     );
     let bytes = builder.finish(root, None);
     // The aliased DAG is compact, but its independently owned leaves are not.
@@ -2368,6 +2371,139 @@ fn aggregate_work_depth_and_vector_allocation_are_bounded() {
 }
 
 #[test]
+fn traceparent_is_optional_and_does_not_change_operation_charges() {
+    let valid = b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let parent = Traceparent::parse(valid).unwrap();
+    assert!(parent.sampled());
+    assert_eq!(
+        parent.trace_id(),
+        0x4bf92f3577b34da6a3ce929d0e0e4736_u128.to_be_bytes()
+    );
+    assert_eq!(parent.parent_id(), 0x00f067aa0ba902b7_u64.to_be_bytes());
+    let mut unsampled = *valid;
+    unsampled[54] = b'0';
+    assert!(!Traceparent::parse(&unsampled).unwrap().sampled());
+
+    let mut builder = Builder::new();
+    let mut decode = |value: Option<&[u8]>| {
+        builder.clear();
+        let op = operations::write_operation(
+            &mut builder,
+            &Operation::Inspect,
+            &mut Budget::new(MAX_REQUEST),
+            0,
+        )
+        .unwrap();
+        let root = g::Request::create(&mut builder, PROTOCOL_VERSION, op, true, true, true, value);
+        let bytes = builder.finish(root, None);
+        let mut charged = 0;
+        let (request, metadata) = decode_request_with_metadata(bytes, &mut |n| {
+            charged += n;
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(request.operation, Operation::Inspect));
+        let support = metadata.reply_support;
+        assert!(support.graphical_panes && support.authority_failure && support.chat_panes);
+        (metadata.traceparent, charged)
+    };
+    let (missing, charge) = decode(None);
+    assert!(missing.is_none());
+    assert!(decode(Some(valid)) == (Some(parent), charge));
+    for malformed in [
+        &valid[..54],
+        &[b'x'; 4096][..],
+        b"00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        b"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+    ] {
+        assert!(decode(Some(malformed)) == (None, charge));
+    }
+    for (index, bad) in [
+        (1, b'1'),
+        (2, b' '),
+        (3, b'+'),
+        (5, b'A'),
+        (35, b'_'),
+        (37, 255),
+        (52, b'0'),
+        (54, b'g'),
+    ] {
+        let mut malformed = *valid;
+        malformed[index] = bad;
+        assert!(decode(Some(&malformed)) == (None, charge));
+    }
+}
+
+#[test]
+fn traceparent_corruption_cannot_bypass_required_request_validation() {
+    let parent =
+        Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap();
+    let mut codec = Codec::new();
+    let request = Request::new(Operation::Inspect);
+    let mut bytes = codec
+        .encode_request_with_traceparent(&request, Some(parent))
+        .unwrap()
+        .to_vec();
+    let (_, traceparent) = root_field(&bytes, 6);
+    bytes[traceparent..traceparent + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let (_, metadata) = decode_request_with_metadata(&bytes, &mut |_| Ok(())).unwrap();
+    assert!(metadata.traceparent.is_none());
+    assert!(decode_request_charged(&bytes, &mut |_| anyhow::bail!("no capacity")).is_err());
+    let (operation, _) = root_field(&bytes, 2);
+    bytes[operation..operation + 2].fill(0);
+    assert!(decode_request(&bytes).is_err());
+}
+
+#[test]
+fn traceparent_preserves_frame_limits_and_admission_class_for_both_encoders() {
+    let parent =
+        Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap();
+    let authority = ClientAuthority {
+        client_id: "client".into(),
+        token: "secret".into(),
+    };
+    for borrowed in [false, true] {
+        let mut codec = Codec::new().with_authority_failures();
+        let mut encode = |length, traceparent| -> anyhow::Result<_> {
+            let request = Request::new(Operation::Pane {
+                pane_id: "pane".into(),
+                request: PaneRequest::Input {
+                    view_id: "view".into(),
+                    data: vec![0; length],
+                },
+            });
+            let bytes = if borrowed {
+                codec.encode_client_request_with_traceparent(
+                    &authority,
+                    &request.operation,
+                    traceparent,
+                )?
+            } else {
+                codec.encode_request_with_traceparent(&request, traceparent)?
+            };
+            let (_, metadata) = decode_request_with_metadata(bytes, &mut |_| Ok(()))?;
+            Ok((bytes.len(), metadata.traceparent))
+        };
+        let overhead = encode(256, None).unwrap().0 - 256;
+        for boundary in [MAX_SMALL_REQUEST, MAX_REQUEST] {
+            // Alignment padding varies with the length, so find the last plain fit.
+            let (length, plain) = (0..=boundary - overhead)
+                .rev()
+                .find_map(|length| {
+                    let plain = encode(length, None).ok()?;
+                    (plain.0 <= boundary).then_some((length, plain))
+                })
+                .unwrap();
+            assert!(boundary - plain.0 < 8);
+            assert!(encode(length, Some(parent)).unwrap() == plain);
+            assert!(encode(length - 256, Some(parent)).unwrap().1 == Some(parent));
+        }
+        assert!(encode(MAX_SMALL_REQUEST, Some(parent)).unwrap().1 == Some(parent));
+        assert!(encode(MAX_REQUEST, Some(parent)).is_err());
+    }
+}
+
+#[test]
 fn borrowed_client_wrapper_matches_owned_operation_without_payload_clones() {
     let authority = ClientAuthority {
         client_id: "client".into(),
@@ -2611,6 +2747,7 @@ fn native_ansi_palettes_reject_invalid_vector_lengths() {
                 false,
                 false,
                 false,
+                (),
             );
             let bytes = builder.finish(root, None);
             assert_eq!(

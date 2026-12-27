@@ -11,6 +11,8 @@ pub const HEADER_LEN: usize = 24;
 pub const FRAME_OVERHEAD: usize = HEADER_LEN;
 /// Maximum native request payload size in bytes, excluding its header.
 pub const MAX_REQUEST: usize = 8 * 1024 * 1024;
+/// Largest payload using the small request admission pool, excluding its header.
+pub const MAX_SMALL_REQUEST: usize = 64 * 1024;
 /// Maximum native response payload size in bytes, excluding its header.
 pub const MAX_RESPONSE: usize = 96 * 1024 * 1024;
 /// Maximum client-event payload size in bytes, excluding its header.

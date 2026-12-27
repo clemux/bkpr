@@ -63,9 +63,24 @@ struct Cli {
 fn main() {
     #[cfg(target_os = "linux")]
     bkpr_core::git_child::exec_if_requested();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    bound_malloc_arenas();
     if let Err(error) = run(Cli::parse()) {
         eprintln!("bkprd: {error:#}");
         std::process::exit(1);
+    }
+}
+/// glibc allows eight arenas per CPU and seldom returns the memory they retain,
+/// so request peaks on many short-lived threads would add up. Setting the bound
+/// here rather than through `MALLOC_ARENA_MAX` keeps it out of pane environments.
+/// The bound is fixed: it replaces even a stricter `MALLOC_ARENA_MAX` or
+/// `GLIBC_TUNABLES` inherited by the daemon.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn bound_malloc_arenas() {
+    const ARENAS: libc::c_int = 8;
+    // SAFETY: mallopt takes plain integers, and no other thread exists yet.
+    if unsafe { libc::mallopt(libc::M_ARENA_MAX, ARENAS) } == 0 {
+        eprintln!("bkprd: could not bound malloc arenas");
     }
 }
 fn run(cli: Cli) -> Result<()> {

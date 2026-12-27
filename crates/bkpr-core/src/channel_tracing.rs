@@ -293,3 +293,204 @@ pub(crate) fn take_wake_diagnostic() -> Option<[u8; 16]> {
     let measurements = resource_telemetry::active()?;
     (measurements.channel_tracing.generation() == Some(generation)).then_some(trace_id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry::{
+        KeyValue,
+        trace::{SpanBuilder, Status},
+    };
+    use std::{
+        borrow::Cow,
+        sync::{Mutex, MutexGuard},
+    };
+
+    const OPERATION: &str = "test.post";
+    const LOCAL_TRACE: [u8; 16] = [1; 16];
+    const CALLER_TRACE: [u8; 16] = [0xab; 16];
+    const CALLER_SPAN: [u8; 8] = [0xcd; 8];
+
+    struct Recorded {
+        parent: SpanContext,
+        context: SpanContext,
+        events: Vec<String>,
+        ended: Arc<Mutex<Vec<Recorded>>>,
+    }
+
+    impl Span for Recorded {
+        fn add_event_with_timestamp<T: Into<Cow<'static, str>>>(
+            &mut self,
+            name: T,
+            _: SystemTime,
+            _: Vec<KeyValue>,
+        ) {
+            self.events.push(name.into().into_owned());
+        }
+        fn span_context(&self) -> &SpanContext {
+            &self.context
+        }
+        fn is_recording(&self) -> bool {
+            true
+        }
+        fn set_attribute(&mut self, _: KeyValue) {}
+        fn set_status(&mut self, _: Status) {}
+        fn update_name<T: Into<Cow<'static, str>>>(&mut self, _: T) {}
+        fn add_link(&mut self, _: SpanContext, _: Vec<KeyValue>) {}
+        fn end_with_timestamp(&mut self, _: SystemTime) {
+            self.ended.lock().unwrap().push(Recorded {
+                parent: self.parent.clone(),
+                context: self.context.clone(),
+                events: std::mem::take(&mut self.events),
+                ended: Arc::default(),
+            });
+        }
+    }
+
+    struct Recorder(Arc<Mutex<Vec<Recorded>>>);
+
+    impl Tracer for Recorder {
+        type Span = Recorded;
+        fn build_with_context(&self, _: SpanBuilder, parent: &Context) -> Recorded {
+            let parent = parent.span().span_context().clone();
+            let trace = if parent.is_valid() {
+                parent.trace_id()
+            } else {
+                TraceId::from_bytes(LOCAL_TRACE)
+            };
+            Recorded {
+                context: SpanContext::new(
+                    trace,
+                    SpanId::from_bytes([2; 8]),
+                    TraceFlags::SAMPLED,
+                    false,
+                    TraceState::default(),
+                ),
+                parent,
+                events: Vec::new(),
+                ended: self.0.clone(),
+            }
+        }
+    }
+
+    // Only one set of measurements is active per process.
+    struct Fixture {
+        measurements: Arc<Measurements>,
+        ended: Arc<Mutex<Vec<Recorded>>>,
+        _exclusive: MutexGuard<'static, ()>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static EXCLUSIVE: Mutex<()> = Mutex::new(());
+            let exclusive = EXCLUSIVE.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Self {
+                measurements: Arc::default(),
+                ended: Arc::default(),
+                _exclusive: exclusive,
+            };
+            fixture.renew_tracer();
+            resource_telemetry::set_active(Some(fixture.measurements.clone()));
+            fixture
+        }
+        fn renew_tracer(&self) {
+            let tracer = BoxedTracer::new(Box::new(Recorder(self.ended.clone())));
+            self.measurements.channel_tracing.set_tracer(Some(tracer));
+        }
+        fn authenticated(&self, parent: Option<Traceparent>) -> PostScope {
+            let scope = PostScope::admit(self.measurements.clone(), OPERATION, parent);
+            scope.dispatch();
+            native_authenticated_post();
+            scope
+        }
+        fn ended(&self) -> Vec<Recorded> {
+            std::mem::take(&mut self.ended.lock().unwrap())
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            resource_telemetry::set_active(None);
+        }
+    }
+
+    fn caller(flags: &str) -> Option<Traceparent> {
+        let value = format!("00-{}-{}-{flags}", "ab".repeat(16), "cd".repeat(8));
+        Some(Traceparent::parse(value.as_bytes()).unwrap())
+    }
+
+    fn assert_joined(span: &Recorded, events: &[&str]) {
+        assert_eq!(span.parent.trace_id().to_bytes(), CALLER_TRACE);
+        assert_eq!(span.parent.span_id().to_bytes(), CALLER_SPAN);
+        assert!(span.parent.is_remote());
+        assert_eq!(span.events, events);
+    }
+
+    #[test]
+    fn a_refused_post_never_joins_the_callers_trace() {
+        let fixture = Fixture::new();
+        let unauthenticated =
+            PostScope::admit(fixture.measurements.clone(), OPERATION, caller("01"));
+        unauthenticated.dispatch();
+        assert_eq!(unauthenticated.finish("refused"), None);
+        assert_eq!(fixture.authenticated(caller("01")).finish("refused"), None);
+        assert!(fixture.ended().is_empty());
+    }
+
+    #[test]
+    fn a_commit_and_an_authorized_replay_join_the_exact_caller_span() {
+        let fixture = Fixture::new();
+        let scope = fixture.authenticated(caller("01"));
+        let (_, producer) = committed_post().unwrap();
+        assert_eq!(producer.trace_id().to_bytes(), CALLER_TRACE);
+        assert_eq!(scope.finish("replied"), Some((OPERATION, CALLER_TRACE)));
+        let scope = fixture.authenticated(caller("01"));
+        replayed_post();
+        assert_eq!(scope.finish("replied"), Some((OPERATION, CALLER_TRACE)));
+
+        let ended = fixture.ended();
+        assert_eq!(ended.len(), 2);
+        let events = |accepted| ["dispatch", "native_authenticated", accepted, "replied"];
+        assert_joined(&ended[0], &events("committed"));
+        assert_joined(&ended[1], &events("replayed"));
+    }
+
+    #[test]
+    fn an_unsampled_first_commit_records_no_span_and_no_producer() {
+        let fixture = Fixture::new();
+        let scope = fixture.authenticated(caller("00"));
+        assert!(committed_post().is_none());
+        assert_eq!(scope.finish("replied"), None);
+        assert!(fixture.ended().is_empty());
+    }
+
+    #[test]
+    fn a_post_without_a_parent_records_a_local_root() {
+        let fixture = Fixture::new();
+        let scope = fixture.authenticated(None);
+        let (_, producer) = committed_post().unwrap();
+        assert_eq!(producer.trace_id().to_bytes(), LOCAL_TRACE);
+        assert_eq!(scope.finish("replied"), Some((OPERATION, LOCAL_TRACE)));
+        let ended = fixture.ended();
+        assert_eq!(ended.len(), 1);
+        assert!(!ended[0].parent.is_valid());
+    }
+
+    #[test]
+    fn a_dropped_or_retired_request_leaves_nothing_for_the_next_one() {
+        let fixture = Fixture::new();
+        drop(fixture.authenticated(caller("01")));
+        assert!(committed_post().is_none());
+
+        let retired = fixture.authenticated(caller("01"));
+        fixture.renew_tracer();
+        assert!(committed_post().is_none());
+        assert_eq!(retired.finish("replied"), None);
+        assert!(fixture.ended().is_empty());
+
+        let scope = fixture.authenticated(None);
+        assert!(committed_post().is_some());
+        assert_eq!(scope.finish("replied"), Some((OPERATION, LOCAL_TRACE)));
+        assert_eq!(fixture.ended().len(), 1);
+    }
+}

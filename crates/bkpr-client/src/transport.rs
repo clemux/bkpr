@@ -204,15 +204,19 @@ pub fn request_using(socket: &Path, request: &Request, mut codec: Codec) -> Resu
 /// A caller-owned connection allows cancellation by shutting down a cloned socket.
 /// Configure read/write deadlines before dispatch; no request is replayed.
 pub fn request_stream(stream: &mut UnixStream, request: &Request) -> Result<Response> {
-    request_stream_using(stream, request, Codec::new())
+    request_stream_using(stream, request, Codec::new(), None)
 }
 
 fn request_stream_using(
     stream: &mut UnixStream,
     request: &Request,
     mut codec: Codec,
+    traceparent: Option<wire::Traceparent>,
 ) -> Result<Response> {
-    request_encoded_stream(stream, codec.encode_request(request)?)
+    request_encoded_stream(
+        stream,
+        codec.encode_request_with_traceparent(request, traceparent)?,
+    )
 }
 
 fn request_client_stream(
@@ -220,9 +224,11 @@ fn request_client_stream(
     authority: &ClientAuthority,
     operation: &Operation,
     mut codec: Codec,
+    traceparent: Option<wire::Traceparent>,
     admit: impl FnOnce() -> bool,
 ) -> Result<Option<Response>> {
-    let payload = codec.encode_client_request(authority, operation)?;
+    let payload =
+        codec.encode_client_request_with_traceparent(authority, operation, traceparent)?;
     if admit() {
         request_encoded_stream(stream, payload).map(Some)
     } else {
@@ -465,6 +471,7 @@ mod tests {
                 },
             },
             Codec::new(),
+            None,
             || true,
         )
         .unwrap_err();

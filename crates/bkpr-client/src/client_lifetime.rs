@@ -497,13 +497,32 @@ impl Endpoint {
 
     /// Dispatch without converting binary pane scenes into diagnostic JSON.
     pub fn checked_payload(&self, operation: Operation) -> Result<Payload> {
-        self.checked_payload_if(operation, || true)?
+        self.checked_payload_with_traceparent(operation, None)
+    }
+
+    /// Dispatch once with an optional trace parent scoped to this call.
+    /// Blocks for the reply. A lost receipt leaves a mutation's outcome unknown.
+    pub fn checked_payload_with_traceparent(
+        &self,
+        operation: Operation,
+        traceparent: Option<wire::Traceparent>,
+    ) -> Result<Payload> {
+        self.dispatch_payload(operation, traceparent, || true)?
             .context("unconditional native request was not dispatched")
     }
 
     pub(crate) fn checked_payload_if(
         &self,
         operation: Operation,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<Option<Payload>> {
+        self.dispatch_payload(operation, None, admit)
+    }
+
+    fn dispatch_payload(
+        &self,
+        operation: Operation,
+        traceparent: Option<wire::Traceparent>,
         admit: impl FnOnce() -> bool,
     ) -> Result<Option<Payload>> {
         let is_observation = observational(&operation);
@@ -537,13 +556,19 @@ impl Endpoint {
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             let _inflight = self.track_request(&stream, is_observation)?;
             let response = match &self.lease.authority {
-                Some(authority) => {
-                    request_client_stream(&mut stream, authority, &operation, self.codec(), admit)?
-                }
+                Some(authority) => request_client_stream(
+                    &mut stream,
+                    authority,
+                    &operation,
+                    self.codec(),
+                    traceparent,
+                    admit,
+                )?,
                 None if admit() => Some(request_stream_using(
                     &mut stream,
                     &Request::new(operation),
                     self.codec(),
+                    traceparent,
                 )?),
                 None => None,
             };
@@ -1740,6 +1765,40 @@ mod tests {
             run(lifetime, listener);
         });
         (directory, socket, server)
+    }
+
+    #[test]
+    fn traceparent_applies_only_to_the_requested_dispatch_on_a_registered_endpoint() {
+        let parent =
+            wire::Traceparent::parse(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+                .unwrap();
+        let (_directory, socket, server) = fixture(move |mut lifetime, listener| {
+            lifetime
+                .write_all(&response(registration(session())))
+                .unwrap();
+            for expected in [Some(parent), None] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let bytes =
+                    wire::read_frame(&mut stream, Kind::Request, wire::MAX_REQUEST).unwrap();
+                let (request, metadata) =
+                    wire::decode_request_with_metadata(&bytes, &mut |_| Ok(())).unwrap();
+                assert!(metadata.traceparent == expected);
+                assert!(
+                    matches!(request.operation, Operation::Client { request, .. } if matches!(*request, Operation::Inspect))
+                );
+                stream.write_all(&response(Value::Null)).unwrap();
+            }
+        });
+        let client = RegisteredClient::register_with_agent_socket(&socket, None).unwrap();
+        let endpoint = client.endpoint().clone();
+        endpoint
+            .checked_payload_with_traceparent(Operation::Inspect, Some(parent))
+            .unwrap();
+        client
+            .endpoint()
+            .checked_payload(Operation::Inspect)
+            .unwrap();
+        server.join().unwrap();
     }
 
     #[test]

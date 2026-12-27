@@ -144,44 +144,28 @@ pub(super) fn read_request<'a>(
     buffers: &'a FrameBuffers,
     decode_work: &WorkStages,
 ) -> Result<(Request, BufferReservation<'a>)> {
-    let mut header = [0; wire::HEADER_LEN];
-    stream.read_exact(&mut header)?;
+    let header = read_header(stream)?;
     read_native(stream, buffers, decode_work, &header)
         .map(|(request, _, reservation)| (request, reservation))
 }
 
-type NativeRequest<'a> = (Request, wire::ReplySupport, BufferReservation<'a>);
-pub(super) enum Incoming<'a> {
-    Native(Result<NativeRequest<'a>>),
-    Administration(
-        Result<(
-            bkpr_protocol::administration::Request,
-            BufferReservation<'a>,
-        )>,
-    ),
-}
+type Header = [u8; wire::HEADER_LEN];
 
-pub(super) fn read_incoming<'a>(
-    stream: &mut UnixStream,
-    buffers: &'a FrameBuffers,
-    decode_work: &WorkStages,
-) -> Incoming<'a> {
+pub(super) fn read_header(stream: &mut UnixStream) -> Result<Header> {
     let mut header = [0; wire::HEADER_LEN];
-    if let Err(error) = stream.read_exact(&mut header) {
-        return Incoming::Native(Err(error.into()));
-    }
-    if header[..4] == bkpr_protocol::administration::MAGIC {
-        Incoming::Administration(read_administration(stream, buffers, decode_work, &header))
-    } else {
-        Incoming::Native(read_native(stream, buffers, decode_work, &header))
-    }
+    stream.read_exact(&mut header)?;
+    Ok(header)
 }
 
-fn read_administration<'a>(
+pub(super) fn is_administration(header: &Header) -> bool {
+    header[..4] == bkpr_protocol::administration::MAGIC
+}
+
+pub(super) fn read_administration<'a>(
     stream: &mut UnixStream,
     buffers: &'a FrameBuffers,
     decode_work: &WorkStages,
-    header: &[u8],
+    header: &Header,
 ) -> Result<(
     bkpr_protocol::administration::Request,
     BufferReservation<'a>,
@@ -199,12 +183,12 @@ fn read_administration<'a>(
     Ok((request, reservation))
 }
 
-fn read_native<'a>(
+pub(super) fn read_native<'a>(
     stream: &mut UnixStream,
     buffers: &'a FrameBuffers,
     decode_work: &WorkStages,
-    header: &[u8],
-) -> Result<NativeRequest<'a>> {
+    header: &Header,
+) -> Result<(Request, wire::ReplySupport, BufferReservation<'a>)> {
     // No worker gate is held while the peer supplies its header or body.
     let length = wire::frame_payload_len(header, Kind::Request, MAX_REQUEST)?;
     let mut reservation = buffers
@@ -228,6 +212,19 @@ fn read_native<'a>(
 mod tests {
     use super::*;
 
+    fn receive_administration<'a>(
+        stream: &mut UnixStream,
+        buffers: &'a FrameBuffers,
+        decode_work: &WorkStages,
+    ) -> Result<(
+        bkpr_protocol::administration::Request,
+        BufferReservation<'a>,
+    )> {
+        let header = read_header(stream)?;
+        assert!(is_administration(&header));
+        read_administration(stream, buffers, decode_work, &header)
+    }
+
     #[test]
     fn administration_uses_existing_budgets_and_does_not_relax_native_admission() {
         use bkpr_protocol::administration as admin;
@@ -235,9 +232,7 @@ mod tests {
         let work = WorkStages::new(1);
         let (mut sender, mut receiver) = UnixStream::pair().unwrap();
         admin::write_request(&mut sender, &admin::Request::Inspect {}).unwrap();
-        let Incoming::Administration(result) = read_incoming(&mut receiver, &buffers, &work) else {
-            panic!("administration was sent to native decoding")
-        };
+        let result = receive_administration(&mut receiver, &buffers, &work);
         let (request, reservation) = result.unwrap();
         assert!(matches!(request, admin::Request::Inspect {}));
         assert!(*buffers.small.lock().unwrap() > 0);
@@ -254,9 +249,9 @@ mod tests {
         .unwrap();
         native[4..8].copy_from_slice(&(PROTOCOL_VERSION + 1).to_le_bytes());
         sender.write_all(&native).unwrap();
-        let Incoming::Native(result) = read_incoming(&mut receiver, &buffers, &work) else {
-            panic!("native mismatch entered administration")
-        };
+        let header = read_header(&mut receiver).unwrap();
+        assert!(!is_administration(&header));
+        let result = read_native(&mut receiver, &buffers, &work, &header);
         assert!(result.is_err());
         assert_eq!(*buffers.small.lock().unwrap(), 0);
     }
@@ -278,10 +273,7 @@ mod tests {
             header[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
             sender.write_all(&header).unwrap();
             sender.write_all(body).unwrap();
-            let Incoming::Administration(result) = read_incoming(&mut receiver, &buffers, &work)
-            else {
-                panic!("invalid administration entered native decoding")
-            };
+            let result = receive_administration(&mut receiver, &buffers, &work);
             assert!(result.is_err());
             assert_eq!(*buffers.small.lock().unwrap(), 0);
         }
@@ -297,20 +289,14 @@ mod tests {
                 header[offset] = value;
             }
             sender.write_all(&header).unwrap();
-            let Incoming::Administration(result) = read_incoming(&mut receiver, &buffers, &work)
-            else {
-                panic!("invalid administration entered native decoding")
-            };
+            let result = receive_administration(&mut receiver, &buffers, &work);
             assert!(result.is_err());
             assert_eq!(*buffers.small.lock().unwrap(), 0);
         }
         let (mut sender, mut receiver) = UnixStream::pair().unwrap();
         admin::write_request(&mut sender, &admin::Request::Inspect {}).unwrap();
         let exhausted = FrameBuffers::new(0, MAX_REQUEST);
-        let Incoming::Administration(result) = read_incoming(&mut receiver, &exhausted, &work)
-        else {
-            panic!("administration bypassed admission")
-        };
+        let result = receive_administration(&mut receiver, &exhausted, &work);
         assert!(result.is_err());
         assert_eq!(*exhausted.small.lock().unwrap(), 0);
     }

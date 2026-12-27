@@ -666,27 +666,31 @@ impl BoundSocket {
                     .name("bkpr-control".into())
                     .spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    let incoming = match capacity::read_incoming(&mut stream, &request_buffers, &decode_work) {
-                        capacity::Incoming::Administration(request) => {
-                            administration::serve(
-                                &mut stream,
-                                request,
-                                &mut reader,
-                                administration::Resources {
-                                    endpoint: &endpoint,
-                                    responses: &responses,
-                                    response_work: &response_work,
-                                    response_buffers: &response_buffers,
-                                    shutdown: &shutdown,
-                                    closing: &closing,
-                                    startup: &startup,
-                                    wake: &wake_write,
-                                },
-                            );
-                            return;
-                        }
-                        capacity::Incoming::Native(request) => request,
-                    };
+                    let header = capacity::read_header(&mut stream);
+                    if let Ok(header) = &header && capacity::is_administration(header) {
+                        let request = capacity::read_administration(
+                            &mut stream, &request_buffers, &decode_work, header,
+                        );
+                        administration::serve(
+                            &mut stream,
+                            request,
+                            &mut reader,
+                            administration::Resources {
+                                endpoint: &endpoint,
+                                responses: &responses,
+                                response_work: &response_work,
+                                response_buffers: &response_buffers,
+                                shutdown: &shutdown,
+                                closing: &closing,
+                                startup: &startup,
+                                wake: &wake_write,
+                            },
+                        );
+                        return;
+                    }
+                    let incoming = header.and_then(|header| {
+                        capacity::read_native(&mut stream, &request_buffers, &decode_work, &header)
+                    });
                     let mut stop = false;
                     let mut subscription = None;
                     let mut lifetime = None;

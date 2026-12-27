@@ -353,13 +353,17 @@ impl Registry {
                         active.deadline = Some(deadline);
                     }
                 }
-                Ok(wake.map(|wake| (wake, deadline)))
+                #[cfg(feature = "resource-telemetry")]
+                let traceparent = store.wake_traceparent(&batch_id);
+                #[cfg(not(feature = "resource-telemetry"))]
+                let traceparent = None::<String>;
+                Ok(wake.map(|wake| (wake, deadline, traceparent)))
             },
         );
         if !matches!(claimed, Ok(Some(Some(_)))) {
             service.release_channel_dispatch(recipient.launch, &batch_id, generation);
         }
-        let (wake, deadline) = match claimed? {
+        let (wake, deadline, traceparent) = match claimed? {
             None => return Ok(WakeClaimPoll::Deferred),
             Some(None) => return Ok(WakeClaimPoll::Empty),
             Some(Some(delivery)) => delivery,
@@ -376,12 +380,17 @@ impl Registry {
             )?;
             bail!("channel subscriber changed before wake response");
         }
-        Ok(WakeClaimPoll::Ready(json!({"notification": {
+        let mut answer = json!({"notification": {
             "notification_id": wake.batch_id, "generation": generation,
             "session_id": receiver.session_id, "mode": receiver.mode,
             "message_count": wake.pending_count, "unread_count": wake.pending_count,
             "channel_wake": wake,
-        }})))
+        }});
+        // Beside the pointer, not in it: an agent has no use for it.
+        if let Some(traceparent) = traceparent {
+            answer["notification"]["traceparent"] = json!(traceparent);
+        }
+        Ok(WakeClaimPoll::Ready(answer))
     }
 
     fn admit_channel_receiver(&self, launch: &Launch, peer: &Peer, receiver: &str) -> Result<()> {

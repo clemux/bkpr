@@ -103,6 +103,7 @@ impl WakeLinks {
         tracing: &Tracing,
         claim: &ChannelClaim<'_>,
         messages: impl Iterator<Item = &'a MessageId>,
+        addressed: Option<&str>,
         pending_count: u32,
     ) {
         let Some(generation) = tracing.generation() else {
@@ -113,15 +114,21 @@ impl WakeLinks {
         }
         prune(&mut self.claims);
         let producers = self.take_producers(claim.recipient, messages);
-        if producers.is_empty() {
+        // The wake belongs to the post addressed to the recipient, or else to the newest.
+        let Some(cause) = producers
+            .iter()
+            .find(|(message, _)| addressed == Some(message.as_ref()))
+            .or(producers.last())
+            .map(|(_, span)| span.clone())
+        else {
             return;
-        }
+        };
         let Some(mut span) = tracing.start(
             generation,
             "channel.wake.claim",
             SystemTime::now(),
             SpanKind::Internal,
-            None,
+            Some(cause.clone()),
         ) else {
             return;
         };
@@ -130,8 +137,12 @@ impl WakeLinks {
             "bkpr.wake.producer_links",
             producers.len() as i64,
         ));
-        for producer in producers {
-            span.add_link(producer, Vec::new());
+        let mut linked = vec![cause];
+        for (_, producer) in producers {
+            if !linked.contains(&producer) {
+                linked.push(producer.clone());
+                span.add_link(producer, Vec::new());
+            }
         }
         retain(
             &mut self.claims,
@@ -151,7 +162,7 @@ impl WakeLinks {
         &mut self,
         recipient: ChannelRecipient<'_>,
         messages: impl Iterator<Item = &'a MessageId>,
-    ) -> Vec<SpanContext> {
+    ) -> Vec<(MessageId, SpanContext)> {
         prune(&mut self.producers);
         let mut producers = Vec::new();
         for message in messages {
@@ -160,12 +171,18 @@ impl WakeLinks {
                     && link.key.launch == recipient.launch
                     && link.key.binding == recipient.binding
             }) && let Some(link) = self.producers.remove(index)
-                && !producers.contains(&link.span)
             {
-                producers.push(link.span);
+                producers.push((link.key.message, link.span));
             }
         }
         producers
+    }
+
+    /// The claim's span as a W3C `traceparent`, for the turn this batch starts.
+    pub(super) fn claim_traceparent(&self, batch: &str) -> Option<String> {
+        let link = self.claims.iter().rev().find(|link| link.key.id == batch)?;
+        let span = &link.span;
+        Some(format!("00-{}-{}-01", span.trace_id(), span.span_id()))
     }
 
     pub(super) fn settled(
@@ -266,7 +283,7 @@ mod tests {
         let messages = [&first, &second];
         assert_eq!(
             links.take_producers(recipient, messages.into_iter()),
-            vec![context(1)]
+            vec![(first.clone(), context(1))]
         );
         assert!(
             links
@@ -281,7 +298,7 @@ mod tests {
                 },
                 messages.into_iter()
             ),
-            vec![context(2)],
+            vec![(second.clone(), context(2))],
         );
     }
 

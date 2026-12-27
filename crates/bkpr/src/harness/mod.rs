@@ -4,6 +4,7 @@ mod agy;
 mod assets;
 mod claude;
 mod claude_inbox;
+mod claude_trace;
 mod claude_wake;
 mod codex;
 mod codex_usage;

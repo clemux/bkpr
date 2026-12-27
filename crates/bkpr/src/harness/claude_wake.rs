@@ -38,7 +38,7 @@ const REGISTRATION: &str = "wake-registration";
 /// The conversation most recently bound by Claude's own hook.
 const SESSION: &str = "wake-session";
 
-fn read(directory: &Path, name: &str) -> Result<Option<String>> {
+pub(super) fn read(directory: &Path, name: &str) -> Result<Option<String>> {
     match fs::read_to_string(directory.join(name)) {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -47,7 +47,7 @@ fn read(directory: &Path, name: &str) -> Result<Option<String>> {
 }
 
 /// Replace a launch-private value atomically, so readers need no lock.
-fn publish(directory: &Path, name: &str, value: &str) -> Result<()> {
+pub(super) fn publish(directory: &Path, name: &str, value: &str) -> Result<()> {
     replace(directory, name, value, false).map(drop)
 }
 
@@ -446,6 +446,7 @@ fn receive(
         }
         // The daemon has already consumed this work and calls it unknown unless
         // we report otherwise, so a crash after this write can't replay it.
+        super::claude_trace::offered(directory, id, pointer["traceparent"].as_str());
         send(json!({"wake":{"id":id,"session_id":session,"text":text}}))?;
         let outcome = match messages.recv() {
             Ok(Message::Receipt(settlement)) if settlement.id == id => bounded(settlement.outcome),

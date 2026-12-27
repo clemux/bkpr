@@ -215,6 +215,7 @@ impl Store {
                     tracing,
                     claim,
                     items.iter().map(|item| &item.id),
+                    addressed_message_id,
                     pending_count,
                 );
             }
@@ -227,6 +228,12 @@ impl Store {
             pending_count,
             addressed_message_id: addressed_message_id.map(|id| MessageId(id.to_owned())),
         }))
+    }
+
+    /// The trace a claimed batch belongs to, as a `traceparent`, while claims are traced.
+    #[cfg(feature = "resource-telemetry")]
+    pub(crate) fn wake_traceparent(&self, batch: &str) -> Option<String> {
+        self.wake_links.as_ref()?.claim_traceparent(batch)
     }
 
     /// Checks the exact unresolved batch, its deadline, and current recipient channel access.

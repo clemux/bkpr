@@ -631,6 +631,9 @@ pub(super) fn hook() -> Result<()> {
         let Some(id) = root_session(&value)? else {
             return Ok(());
         };
+        if value["hook_event_name"] == "UserPromptSubmit" {
+            super::claude_trace::submitted(&claude_inbox::directory()?, &value);
+        }
         publish_conversation(&capture, &value, id)?;
         if matches!(
             value["hook_event_name"].as_str(),

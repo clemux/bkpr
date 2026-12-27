@@ -632,7 +632,7 @@ pub(super) fn hook() -> Result<()> {
             return Ok(());
         };
         if value["hook_event_name"] == "UserPromptSubmit" {
-            super::claude_trace::submitted(&claude_inbox::directory()?, &value);
+            super::claude_trace::submitted(&value);
         }
         publish_conversation(&capture, &value, id)?;
         if matches!(

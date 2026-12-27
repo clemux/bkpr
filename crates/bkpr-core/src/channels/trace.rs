@@ -127,16 +127,13 @@ impl WakeLinks {
             return;
         };
         span.set_attribute(KeyValue::new("bkpr.wake.pending", i64::from(pending_count)));
+        let others = others(&cause, producers);
         span.set_attribute(KeyValue::new(
             "bkpr.wake.producer_links",
-            producers.len() as i64,
+            others.len() as i64,
         ));
-        let mut linked = vec![cause];
-        for (_, producer) in producers {
-            if !linked.contains(&producer) {
-                linked.push(producer.clone());
-                span.add_link(producer, Vec::new());
-            }
+        for producer in others {
+            span.add_link(producer, Vec::new());
         }
         retain(
             &mut self.claims,
@@ -247,6 +244,17 @@ fn cause<'a>(
         .map(|(_, span)| span)
 }
 
+/// The wake's other posts, which its span links to: each once, without the one it belongs to.
+fn others(cause: &SpanContext, producers: Vec<(MessageId, SpanContext)>) -> Vec<SpanContext> {
+    let mut others = Vec::new();
+    for (_, producer) in producers {
+        if producer != *cause && !others.contains(&producer) {
+            others.push(producer);
+        }
+    }
+    others
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +327,8 @@ mod tests {
         assert_eq!(cause(&posts, Some("untraced")), Some(&context(3)));
         assert_eq!(cause(&posts, None), Some(&context(3)));
         assert_eq!(cause(&[], None), None);
+        assert_eq!(others(&context(2), posts), [context(1), context(3)]);
+        assert!(others(&context(1), vec![(MessageId("first".into()), context(1))]).is_empty());
     }
 
     #[test]

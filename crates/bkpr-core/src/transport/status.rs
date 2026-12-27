@@ -199,7 +199,8 @@ mod tests {
             )
             .unwrap();
         });
-        wire::write_frame(&mut sender, Kind::Request, &vec![0; MAX_STATUS_REQUEST + 1]).unwrap();
+        let frame = wire::encode_frame(Kind::Request, &[0; MAX_STATUS_REQUEST + 1]).unwrap();
+        sender.write_all(&frame[..wire::HEADER_LEN]).unwrap();
         let bytes = wire::read_frame(&mut sender, Kind::Response, 4096).unwrap();
         let response = wire::decode_response(&bytes).unwrap();
         assert!(!response.ok && response.result.is_none());
